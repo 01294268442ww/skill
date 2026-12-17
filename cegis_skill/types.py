@@ -5,10 +5,48 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from cegis_skill.sanitize import sanitize_params, sanitize_target
+
+
+@dataclass(frozen=True)
+class ActionAttempt:
+    """单次有序动作尝试记录 (严格 7 字段白名单, 供 Stage 1 v3 归因与审计)。"""
+
+    step: int
+    event_index: int
+    op: str
+    target: str = ""
+    params: dict[str, Any] = field(default_factory=dict)
+    ok: bool = True
+    rejected: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "step": int(self.step),
+            "event_index": int(self.event_index),
+            "op": str(self.op),
+            "target": sanitize_target(self.target),
+            "params": sanitize_params(self.params),
+            "ok": bool(self.ok),
+            "rejected": bool(self.rejected),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "ActionAttempt":
+        return cls(
+            step=int(data["step"]),
+            event_index=int(data["event_index"]),
+            op=str(data["op"]),
+            target=sanitize_target(data.get("target", "")),
+            params=sanitize_params(data.get("params", {})),
+            ok=bool(data.get("ok", True)),
+            rejected=bool(data.get("rejected", False)),
+        )
+
 
 @dataclass(frozen=True)
 class StepRecord:
-    """跨基准统一的轨迹单步记录 (op, args, ok, obs)。"""
+    """跨基准统一的轨迹单步记录 (op, args, ok, obs; v3 可选有序 actions)。"""
 
     step: int
     op: str
@@ -16,6 +54,8 @@ class StepRecord:
     ok: bool
     obs: str
     apis: tuple[str, ...] = ()
+    # None = 证据缺失 (如旧日志或未采集); () = 该步确无已执行动作。
+    actions: tuple[ActionAttempt, ...] | None = None
 
     @property
     def code(self) -> str:
@@ -28,6 +68,7 @@ class TaskInfo:
     task_id: str
     instruction: str
     metadata: dict[str, Any] = field(default_factory=dict)
+    scenario_id: str | None = None
 
 
 @dataclass
@@ -44,6 +85,10 @@ class Trajectory:
     obs_hashes: list[str] = field(default_factory=list)
     # 记录每步实际注入的技能 ID (None 表示显式弃权 empty)
     injected_skill_ids: list[str | None] = field(default_factory=list)
+    # 可选奖励上界与可比性元数据 (缺失时不预设上界)
+    reward_upper_bound: float | None = None
+    comparable: bool = True
+    incomparable_reason: str = ""
 
     @property
     def total_tokens(self) -> int:

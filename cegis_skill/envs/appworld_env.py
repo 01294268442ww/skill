@@ -9,7 +9,7 @@ import re
 import subprocess
 from typing import Any, Sequence
 
-from cegis_skill.types import StepRecord, TaskInfo
+from cegis_skill.types import ActionAttempt, StepRecord, TaskInfo
 
 ACTOR_SYSTEM_PROMPT = """Complete the user's task in the local AppWorld simulation.
 You can run Python with the prebound `apis` object. Discover interfaces using:
@@ -82,6 +82,10 @@ def parse_actor_code(text: str) -> str:
 
 
 def _dict_to_step(d: dict[str, Any]) -> tuple[StepRecord, str, bool]:
+    raw_actions = d.get("actions")
+    actions: tuple[ActionAttempt, ...] | None = None
+    if raw_actions is not None:
+        actions = tuple(ActionAttempt.from_dict(a) for a in raw_actions)
     rec = StepRecord(
         step=int(d["step"]),
         op=str(d["op"]),
@@ -89,6 +93,7 @@ def _dict_to_step(d: dict[str, Any]) -> tuple[StepRecord, str, bool]:
         ok=bool(d["ok"]),
         obs=str(d["obs"]),
         apis=tuple(str(a) for a in d.get("apis", ())),
+        actions=actions,
     )
     return rec, str(d["obs_hash"]), bool(d["done"])
 
@@ -135,7 +140,12 @@ class AppWorldClient:
             raise PermissionError(f"split '{split}' is forbidden; allowed={sorted(self.allowed_splits)}")
         resp = self._rpc({"cmd": "load_split", "split": split})
         return [
-            TaskInfo(task_id=t["task_id"], instruction=t["instruction"], metadata=t["metadata"])
+            TaskInfo(
+                task_id=t["task_id"],
+                instruction=t["instruction"],
+                metadata=t["metadata"],
+                scenario_id=t.get("scenario_id"),
+            )
             for t in resp["tasks"]
         ]
 

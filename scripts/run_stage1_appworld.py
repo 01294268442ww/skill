@@ -16,6 +16,7 @@ from cegis_skill.embedder import build_embedder
 from cegis_skill.engine import (
     ALGO_V1,
     ALGO_V2,
+    ALGO_V3,
     attribute_pair,
     first_trigger_step,
     propose_skill,
@@ -308,11 +309,19 @@ def run_train_only(args: argparse.Namespace) -> None:
     env = AppWorldClient(allowed_splits=_TRAIN_ONLY)
     try:
         train_tasks = env.load_split("train")[: args.num_train]
+        resume_meta = (
+            {
+                "llm_config": llm_cfg.masked(),
+                "embed_config": stage_cfg.embed.masked(args.embed_backend),
+            }
+            if args.algo_version == ALGO_V3
+            else None
+        )
         verified, pending, suppressed, ledger = run_stage1_train(
             train_tasks, env, llm, embedder.encode, build_actor_messages, parse_actor_code,
             tau=stage_cfg.tau, r_max=stage_cfg.r_max, n_pair=stage_cfg.n_pair, k_win=stage_cfg.k_win,
             max_steps=args.max_steps, outcome_only=(args.arm == "outcome_only"),
-            algo_version=args.algo_version, checkpoint_dir=out_dir,
+            algo_version=args.algo_version, checkpoint_dir=out_dir, resume_meta=resume_meta,
         )
         summary = {
             "mode": "train-only",
@@ -357,19 +366,34 @@ def run_arm(args: argparse.Namespace) -> None:
             verified, pending, suppressed, ledger = [], [], [], None
             t_train = 0
         else:
+            resume_meta = (
+                {
+                    "llm_config": llm_cfg.masked(),
+                    "embed_config": stage_cfg.embed.masked(args.embed_backend),
+                }
+                if args.algo_version == ALGO_V3
+                else None
+            )
             verified, pending, suppressed, ledger = run_stage1_train(
                 train_tasks, env, llm, embedder.encode, build_actor_messages, parse_actor_code,
                 tau=stage_cfg.tau, r_max=stage_cfg.r_max, n_pair=stage_cfg.n_pair, k_win=stage_cfg.k_win,
                 max_steps=args.max_steps, outcome_only=(args.arm == "outcome_only"),
                 algo_version=args.algo_version, checkpoint_dir=out_dir / "train_ckpt",
+                resume_meta=resume_meta,
             )
             t_train = ledger.t_train
 
         eval_max_steps = args.vanilla_ib_steps if args.arm == "vanilla_ib" else args.max_steps
+        skill_scenarios = (
+            {sid: str(lc.get("source_scenario", "unknown")) for sid, lc in ledger.skill_lifecycles.items()}
+            if ledger is not None and args.algo_version == ALGO_V3
+            else None
+        )
         trajs, t_deploy = run_eval_frozen(
             eval_tasks, env, llm, embedder.encode, build_actor_messages, parse_actor_code,
             verified_skills=verified, tau=stage_cfg.tau, max_steps=eval_max_steps,
             algo_version=args.algo_version, use_step0_static=args.step0_static,
+            skill_scenarios=skill_scenarios,
         )
         summary = {
             "arm": args.arm,
@@ -403,7 +427,7 @@ def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--mode", choices=["smoke", "neighbor-audit", "train-only", "arm"], default="smoke")
     p.add_argument("--arm", choices=["no_memory", "vanilla_ib", "outcome_only", "ours_stage1"], default="ours_stage1")
-    p.add_argument("--algo-version", choices=[ALGO_V1, ALGO_V2], default=ALGO_V2)
+    p.add_argument("--algo-version", choices=[ALGO_V1, ALGO_V2, ALGO_V3], default=ALGO_V2)
     p.add_argument("--run-name", required=True)
     p.add_argument("--num-tasks", type=int, default=6)
     p.add_argument("--max-synth-tasks", type=int, default=2)

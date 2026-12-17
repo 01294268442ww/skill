@@ -320,3 +320,32 @@ for each task q in Test_Set:
 2. **Stage 2 双向验收门**：若 `Ours-Stage2` 相对 `Ours-Stage1` 没有带来更高成功率或更低部署 Token，直接判定 $U(s)$ 无效并舍弃，不强行保留；
 3. **等预算硬红线**：若最终方案在独立留出测试集上未能在**相同或更低 $T_{\text{deploy}}$** 下战胜 `Vanilla-IB`（多跑几步），如实报告负结果，不堆新模块掩盖；
 4. 若 `Outcome-only` 与我方选出完全相同的正式库 $\mathcal{L}_{\text{ver}}$，不把相同分数包装成归因优势；若某基准底座已接近满分（无足够失败样本），直接切换至真正有失败空间的基准。
+
+---
+
+## 8. Stage 1 v3 修订说明（`stage1_v3`：方案 A 正式判分，方案 B 仅离线只读对照）
+
+为保留 `v1`/`v2` 代码路径、提示词、断点与历史结果完全不变，`stage1_v3` 作为独立版本新增实现（**不实现** PrepChain、依赖图、准备链窗口、领域规则库、休眠规则或新的正式判分超参）：
+
+1. **基准无关的有序动作事实（`ActionAttempt`）**：
+   - 区分决策步与步内有序动作尝试：`(step, event_index, op, target, params, ok, rejected)`，严格 7 字段白名单并在入盘/跨进程前脱敏（先正则脱敏再截断，敏感键置 `<REDACTED>`，长文本置 `<TEXT_REDACTED>`）。
+   - 区分 `actions=None`（证据缺失）与 `actions=()`（该步确无已执行动作）；未执行的生成文本不得计为动作或分叉。
+   - AppWorld 适配器在去重和整步汇总前捕获逐次调用（保留重复、失败与拒绝），可选提供 `scenario_id` 与 `reward_upper_bound=1.0`；缺失时核心代码分别记 `unknown` / `unknown_upper_bound`。
+2. **受限 `match_py` 视图与通用提示词**：
+   - `v3` `match_py` 仅暴露 `action.op`、`action.target`、`action.params`，静态与运行期均隔离 `ok`、`obs`、`args`、`code`、`apis`、`status`、`reward`、`success`、`rejected`。
+   - `PROPOSER_SYSTEM_PROMPT_V3` 不预设应用名、API、HTTP、Python 动作源码或任务 ID 格式；重试时复用单次调用传回脱敏后的上一假设、动作差异与证伪原因，不增加调用轮次。
+3. **方案 A（唯一正式归因规则，原题与跨题共用）**：
+   - 按规范化 `(op, target, params)` 及步内 `event_index` 顺序查找 `t_div (>= t_trig)`，不要求 `t_div == t_trig`。
+   - `A_s` = 至少一次匹配尝试成功（`ok and not rejected`）；`F_s` = 首次匹配尝试失败（同一步先失败再成功为 `A_s=1, F_s=1`，不得记胜）。
+   - `common = valid AND evidence_complete AND reward_improved AND A_s AND NOT F_s AND (t_div, t_do 存在) AND NOT baseline_matched_div`
+   - `W_A = common AND (gap == 0 OR (gap == 1 AND div_ok))`（其中 `gap = t_do - t_div`，`div_ok` 为注入臂首分叉步执行成功）
+   - `L = valid AND (t_div 存在) AND reward_degraded`
+   - 缺证据时 `W_A=0` 并单列 `unknown_missing_evidence`；可确认的伤害独立计 `L=1`。
+   - 用环境 `success` 判是否解决与成功翻转，用 `reward` 判改善与退化，两者分开报告。
+4. **独立只读方案 B 脚本（`scripts/eval_scheme_b_offline.py`）**：
+   - 训练引擎不计算方案 B。独立脚本仅使用标准库只读解析 `pair_audit.jsonl`（或旧版 `events.jsonl` + `state.json`），且拒绝将输出写入 `--run-dir` 内。
+   - 唯一变化是取消延迟上限：`W_B = common AND (gap == 0 OR (gap > 0 AND div_ok))`。旧日志缺失必要字段时标记 `unknown`，不推测、不追认历史案例（如 `s_047`）。
+5. **最小审计日志与严格断点校验**：
+   - 每对原题/跨题分叉以白名单脱敏格式写入 `pair_audit.jsonl`（不含原始代码、观察、凭据或 PII）。
+   - 续跑严格校验 `config`、`resume_meta`（`llm_config` / `embed_config`）以及 `completed_task_ids_ordered` 有序任务前缀。
+   - 摘要单列 `abstain`、`retry`、`tie` 成本、每条候选成本、`reward_improvements`、`success_flips`、`uncertified_improvements`、`confirmed_harms` 与 `credit_rejection_rate_fcr`（按规则拒绝记功的比例）。

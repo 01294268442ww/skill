@@ -7,7 +7,8 @@ import re
 from dataclasses import dataclass
 from typing import Any, Sequence
 
-from cegis_skill.types import StepRecord
+from cegis_skill.sanitize import contains_sensitive_info, sanitize_params, sanitize_target
+from cegis_skill.types import ActionAttempt, StepRecord
 
 MAX_GUIDANCE_TOKENS = 50
 MAX_EXPR_CHARS = 500
@@ -42,6 +43,11 @@ _SAFE_METHODS: dict[type, frozenset[str]] = {
 }
 
 _ALLOWED_STEP_ATTRS = frozenset({"step", "op", "args", "code", "ok", "obs", "apis"})
+# v3 严格视图: match_py 仅暴露 op/target/params (隔离 ok/obs/args/code/apis/status/reward/success/rejected)
+_MATCH_V3_ATTRS = frozenset({"op", "target", "params"})
+_TRIGGER_ACTION_V3_ATTRS = frozenset({"op", "target", "params", "ok", "rejected"})
+_STEP_V3_ATTRS = frozenset({"step", "op", "ok", "obs", "actions"})
+_TRIGGER_V3_ATTRS = _STEP_V3_ATTRS | _TRIGGER_ACTION_V3_ATTRS
 
 _ALLOWED_NODES = (
     ast.Expression,
@@ -117,6 +123,66 @@ class _StepView:
         )
 
 
+@dataclass(frozen=True)
+class _ActionAttemptView:
+    """v3 match_py 受限只读视图: 仅暴露动作身份与脱敏参数, 隔离一切执行结果。"""
+
+    op: str
+    target: str
+    params: dict[str, Any]
+
+    @classmethod
+    def from_attempt(cls, a: ActionAttempt) -> "_ActionAttemptView":
+        return cls(
+            op=str(a.op),
+            target=sanitize_target(a.target),
+            params=sanitize_params(a.params),
+        )
+
+
+@dataclass(frozen=True)
+class _TriggerActionView:
+    """v3 trigger_py 内嵌动作只读视图: 可见操作与成功/拒绝状态。"""
+
+    op: str
+    target: str
+    params: dict[str, Any]
+    ok: bool
+    rejected: bool
+
+    @classmethod
+    def from_attempt(cls, a: ActionAttempt) -> "_TriggerActionView":
+        return cls(
+            op=str(a.op),
+            target=sanitize_target(a.target),
+            params=sanitize_params(a.params),
+            ok=bool(a.ok),
+            rejected=bool(a.rejected),
+        )
+
+
+@dataclass(frozen=True)
+class _StepViewV3:
+    """v3 trigger_py 历史步只读视图: 不暴露原始代码 args/code 或 apis。"""
+
+    step: int
+    op: str
+    ok: bool
+    obs: str
+    actions: tuple[_TriggerActionView, ...]
+
+    @classmethod
+    def from_record(cls, r: StepRecord) -> "_StepViewV3":
+        acts = tuple(_TriggerActionView.from_attempt(a) for a in (r.actions or ()))
+        return cls(
+            step=int(r.step),
+            op=str(r.op),
+            ok=bool(r.ok),
+            obs=str(r.obs),
+            actions=acts,
+        )
+
+
 def count_guidance_tokens(text: str) -> int:
     """保守 token 估算: 英文单词/数字/标点各计 1, 中文按单字计 1。"""
     return len(_TOKEN_RE.findall(text or ""))
@@ -147,7 +213,9 @@ def _validate_ast(
     root_names: frozenset[str],
     comp_depth: int,
     counter: list[int],
+    allowed_attrs: frozenset[str] | None = None,
 ) -> None:
+    attrs = _ALLOWED_STEP_ATTRS if allowed_attrs is None else allowed_attrs
     counter[0] += 1
     if counter[0] > MAX_AST_NODES:
         raise SandboxError("AST too complex")
@@ -169,6 +237,7 @@ def _validate_ast(
                 root_names=root_names,
                 comp_depth=next_depth,
                 counter=counter,
+                allowed_attrs=attrs,
             )
             counter[0] += sum(1 for _ in ast.walk(gen.target))
             if counter[0] > MAX_AST_NODES:
@@ -181,6 +250,7 @@ def _validate_ast(
                     root_names=root_names,
                     comp_depth=next_depth,
                     counter=counter,
+                    allowed_attrs=attrs,
                 )
         _validate_ast(
             node.elt,
@@ -188,6 +258,7 @@ def _validate_ast(
             root_names=root_names,
             comp_depth=next_depth,
             counter=counter,
+            allowed_attrs=attrs,
         )
         return
 
@@ -206,7 +277,7 @@ def _validate_ast(
         if node.attr.startswith("_"):
             raise SandboxError(f"dunder/private attribute forbidden: {node.attr}")
         all_methods = frozenset().union(*_SAFE_METHODS.values())
-        if node.attr not in _ALLOWED_STEP_ATTRS and node.attr not in all_methods:
+        if node.attr not in attrs and node.attr not in all_methods:
             raise SandboxError(f"disallowed attribute: {node.attr}")
     if isinstance(node, ast.Call):
         if node.keywords:
@@ -228,10 +299,16 @@ def _validate_ast(
             root_names=root_names,
             comp_depth=comp_depth,
             counter=counter,
+            allowed_attrs=attrs,
         )
 
 
-def parse_safe_expr(expr: str, *, allowed_names: frozenset[str]) -> ast.Expression:
+def parse_safe_expr(
+    expr: str,
+    *,
+    allowed_names: frozenset[str],
+    allowed_attrs: frozenset[str] | None = None,
+) -> ast.Expression:
     """解析并静态校验单行只读布尔表达式 (ast.Store 仅限受限推导式局部绑定)。"""
     src = (expr or "").strip()
     if not src:
@@ -245,7 +322,14 @@ def parse_safe_expr(expr: str, *, allowed_names: frozenset[str]) -> ast.Expressi
     except SyntaxError as exc:
         raise SandboxError(f"syntax error: {exc.msg}") from exc
 
-    _validate_ast(tree, scope=allowed_names, root_names=allowed_names, comp_depth=0, counter=[0])
+    _validate_ast(
+        tree,
+        scope=allowed_names,
+        root_names=allowed_names,
+        comp_depth=0,
+        counter=[0],
+        allowed_attrs=allowed_attrs,
+    )
     return tree
 
 
@@ -364,6 +448,12 @@ def _eval_node(node: ast.AST, env: dict[str, Any], budget: _EvalBudget | None = 
     if isinstance(node, ast.Attribute):
         obj = _eval_node(node.value, env, budget)
         if isinstance(obj, _StepView) and node.attr in _ALLOWED_STEP_ATTRS:
+            return getattr(obj, node.attr)
+        if isinstance(obj, _ActionAttemptView) and node.attr in _MATCH_V3_ATTRS:
+            return getattr(obj, node.attr)
+        if isinstance(obj, _TriggerActionView) and node.attr in _TRIGGER_ACTION_V3_ATTRS:
+            return getattr(obj, node.attr)
+        if isinstance(obj, _StepViewV3) and node.attr in _STEP_V3_ATTRS:
             return getattr(obj, node.attr)
         raise SandboxError(f"attribute access denied on {type(obj).__name__}.{node.attr}")
     if isinstance(node, ast.Call):
@@ -487,4 +577,108 @@ def validate_skill(
     # 静态测试: 即使是空轨迹, 也禁止字面常量恒真 match (如 "True" / "1")
     if isinstance(match_tree.body, ast.Constant) and bool(match_tree.body.value):
         return False, "vacuous_match_constant_true"
+    return True, "ok"
+
+
+# ==================== Stage 1 v3 受限视图与校验 ====================
+
+
+def parse_safe_match_v3(match_src: str) -> ast.Expression:
+    return parse_safe_expr(
+        match_src,
+        allowed_names=frozenset({"action"}),
+        allowed_attrs=_MATCH_V3_ATTRS,
+    )
+
+
+def parse_safe_trigger_v3(trigger_src: str) -> ast.Expression:
+    return parse_safe_expr(
+        trigger_src,
+        allowed_names=frozenset({"task", "history"}),
+        allowed_attrs=_TRIGGER_V3_ATTRS,
+    )
+
+
+def eval_match_v3(match_src: str, attempt: ActionAttempt) -> bool:
+    tree = parse_safe_match_v3(match_src)
+    return bool(_eval_node(tree, {"action": _ActionAttemptView.from_attempt(attempt)}))
+
+
+def eval_trigger_v3(trigger_src: str, task_instruction: str, history: Sequence[StepRecord]) -> bool:
+    tree = parse_safe_trigger_v3(trigger_src)
+    views = [_StepViewV3.from_record(s) for s in history]
+    return bool(_eval_node(tree, {"task": str(task_instruction), "history": views}))
+
+
+def first_trigger_step_v3(trigger_src: str, task_instruction: str, steps: Sequence[StepRecord]) -> int | None:
+    """0 ms 在已有轨迹上查找首次满足 v3 trigger(task, history[:t-1]) 的步号 (1-indexed)。"""
+    tree = parse_safe_trigger_v3(trigger_src)
+    views = [_StepViewV3.from_record(s) for s in steps]
+    task_s = str(task_instruction)
+    for t in range(1, len(views) + 1):
+        if bool(_eval_node(tree, {"task": task_s, "history": views[: t - 1]})):
+            return t
+    return None
+
+
+def validate_skill_v3(
+    trigger_src: str,
+    match_src: str,
+    guidance: str,
+    baseline_steps: Sequence[StepRecord],
+    task_instruction: str = "",
+) -> tuple[bool, str]:
+    """v3 安全守门: 脱敏字面量检查 + 受限 match_py 视图 + 逐动作非空泛与基线反匹配校验。"""
+    g = (guidance or "").strip()
+    if not g:
+        return False, "empty_guidance"
+    toks = count_guidance_tokens(g)
+    if toks > MAX_GUIDANCE_TOKENS:
+        return False, f"guidance_too_long({toks}>{MAX_GUIDANCE_TOKENS})"
+    if contains_sensitive_info(g):
+        return False, "sensitive_info_in_guidance"
+    if contains_sensitive_info(trigger_src):
+        return False, "sensitive_info_in_trigger"
+    if contains_sensitive_info(match_src):
+        return False, "sensitive_info_in_match"
+
+    try:
+        trig_tree = parse_safe_trigger_v3(trigger_src)
+        match_tree = parse_safe_match_v3(match_src)
+    except SandboxError as exc:
+        return False, f"sandbox_error:{exc}"
+
+    if isinstance(match_tree.body, ast.Constant) and bool(match_tree.body.value):
+        return False, "vacuous_match_constant_true"
+    if not any(isinstance(n, ast.Name) and n.id == "action" for n in ast.walk(match_tree)):
+        return False, "vacuous_match_no_action_ref"
+
+    if any(s.actions is None for s in baseline_steps):
+        return False, "missing_action_evidence"
+
+    views = [_StepViewV3.from_record(s) for s in baseline_steps]
+    task_s = str(task_instruction)
+    t_trig: int | None = None
+    all_match_results: list[bool] = []
+    per_step_match: list[list[bool]] = []
+    try:
+        for t in range(1, len(views) + 1):
+            res = bool(_eval_node(trig_tree, {"task": task_s, "history": views[: t - 1]}))
+            if res and t_trig is None:
+                t_trig = t
+        for step in baseline_steps:
+            step_res: list[bool] = []
+            ordered = sorted(step.actions or (), key=lambda a: a.event_index)
+            for attempt in ordered:
+                mr = bool(_eval_node(match_tree, {"action": _ActionAttemptView.from_attempt(attempt)}))
+                step_res.append(mr)
+                all_match_results.append(mr)
+            per_step_match.append(step_res)
+    except Exception as exc:
+        return False, f"eval_error:{type(exc).__name__}:{exc}"
+
+    if all_match_results and all(all_match_results):
+        return False, "vacuous_match_all_true"
+    if t_trig is not None and t_trig <= len(per_step_match) and any(per_step_match[t_trig - 1]):
+        return False, f"match_true_on_baseline_step_{t_trig}"
     return True, "ok"

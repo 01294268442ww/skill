@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 from typing import Any
@@ -25,6 +27,128 @@ _AUTH_APIS = {
     "login", "logout", "refresh_token", "show_account_passwords", "show_account_access_tokens",
     "send_verification_code",
 }
+
+# 与 cegis_skill/sanitize.py 对齐的内联脱敏规则 (worker 独立运行在 appworld_env, 不依赖主包 import)
+_SENSITIVE_SUBSTRINGS = (
+    "password", "passwd", "secret", "token", "api_key", "apikey", "credential",
+    "email", "phone", "address", "ssn", "cvv", "cookie", "session", "bearer",
+    "username", "user_name", "first_name", "last_name", "full_name", "person",
+    "authorization", "oauth", "description",
+)
+_SENSITIVE_TOKENS = frozenset({
+    "auth", "mail", "card", "body", "message", "messages", "content", "note", "notes",
+    "text", "answer", "query", "bio", "sender", "recipient", "recipients", "password",
+    "passwd", "secret", "token", "credential", "credentials", "email", "emails", "phone",
+    "address", "ssn", "cvv", "cookie", "cookies", "session", "bearer", "username",
+    "person", "description", "to", "cc", "bcc",
+})
+_KEY_SPLIT_RE = re.compile(r"[^a-z0-9]+")
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+_SK_KEY_RE = re.compile(r"\bsk-[A-Za-z0-9_\-]{8,}\b")
+_BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9\-._~+/]+=*", re.IGNORECASE)
+_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_\-]{5,}\.[A-Za-z0-9_\-]{5,}\.[A-Za-z0-9_\-]{5,}\b")
+_PHONE_RE = re.compile(r"(?<!\w)(?:\+?\d[\d\s().\-]{7,}\d)(?!\w)")
+_KV_SECRET_RE = re.compile(
+    r"(?i)\b(password|passwd|secret|api_key|apikey|access_token|token|authorization|cookie)\b(\s*[:=]\s*)(['\"]?)([^'\"\s,;}{]+)\3"
+)
+_ISO_DATE_SPAN_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?)?\b")
+
+
+def _is_sensitive_key(key: str) -> bool:
+    k = str(key).lower().strip()
+    if not k:
+        return False
+    if any(sub in k for sub in _SENSITIVE_SUBSTRINGS):
+        return True
+    return bool({p for p in _KEY_SPLIT_RE.split(k) if p} & _SENSITIVE_TOKENS)
+
+
+def _scrub_string(val: str) -> str:
+    s = str(val)
+    s = _BEARER_RE.sub("Bearer <REDACTED>", s)
+    s = _JWT_RE.sub("<JWT_REDACTED>", s)
+    s = _SK_KEY_RE.sub("<KEY_REDACTED>", s)
+    s = _EMAIL_RE.sub("<EMAIL_REDACTED>", s)
+    s = _KV_SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{m.group(3)}<REDACTED>{m.group(3)}", s)
+    iso_spans = [m.span() for m in _ISO_DATE_SPAN_RE.finditer(s)]
+    hits = [
+        m.span() for m in _PHONE_RE.finditer(s)
+        if not any(m.start() < ie and m.end() > is_ for is_, ie in iso_spans)
+        and sum(ch.isdigit() for ch in m.group(0)) >= 10
+    ]
+    if not hits:
+        return s
+    parts: list[str] = []
+    pos = 0
+    for st, en in hits:
+        parts.append(s[pos:st])
+        parts.append("<PHONE_REDACTED>")
+        pos = en
+    parts.append(s[pos:])
+    return "".join(parts)
+
+
+def _sanitize_val(val: Any, depth: int = 1) -> Any:
+    if val is None or isinstance(val, (bool, int)):
+        return val
+    if isinstance(val, float):
+        return val if math.isfinite(val) else "<NONFINITE>"
+    if isinstance(val, str):
+        if len(val) > 64:
+            return "<TEXT_REDACTED>"
+        sc = _scrub_string(val)
+        return "<TEXT_REDACTED>" if len(sc) > 64 else sc
+    if isinstance(val, dict):
+        if depth >= 2:
+            return "<NESTED_REDACTED>"
+        return _sanitize_params(val, depth=depth + 1)
+    if isinstance(val, (list, tuple)):
+        if depth >= 2:
+            return "<LIST_REDACTED>"
+        return [_sanitize_val(x, depth=depth + 1) for x in list(val)[:8]]
+    return _sanitize_val(str(val), depth=depth)
+
+
+def _sanitize_params(raw: Any, depth: int = 1) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {}
+    items = sorted(((str(k), v) for k, v in raw.items()), key=lambda kv: kv[0])
+    out: dict[str, Any] = {}
+    for k, v in items[:16]:
+        out[k] = "<REDACTED>" if _is_sensitive_key(k) else _sanitize_val(v, depth=depth)
+    if len(items) > 16:
+        out["__truncated__"] = len(items) - 16
+    return out
+
+
+def _sanitize_target(local_path: str, path_params: dict[str, Any]) -> str:
+    target = str(local_path or "")
+    for k, v in path_params.items():
+        if _is_sensitive_key(k) and v not in (None, ""):
+            target = target.replace(str(v), "<REDACTED>")
+    return _scrub_string(target.strip())[:128]
+
+
+def _extract_raw_params(path_params: dict[str, Any], kwargs: dict[str, Any]) -> dict[str, Any]:
+    merged: dict[str, Any] = {}
+    if isinstance(path_params, dict):
+        merged.update(path_params)
+    for field_name in ("params", "json", "data"):
+        cand = kwargs.get(field_name)
+        if isinstance(cand, dict):
+            merged.update(cand)
+        elif field_name in ("json", "data") and isinstance(cand, (str, bytes)):
+            try:
+                raw_txt = cand.decode("utf-8", errors="ignore") if isinstance(cand, bytes) else cand
+                parsed = json.loads(raw_txt)
+                if isinstance(parsed, dict):
+                    merged.update(parsed)
+            except (ValueError, TypeError):
+                pass
+    headers = kwargs.get("headers")
+    if isinstance(headers, dict) and any(str(k).lower() == "authorization" for k in headers):
+        merged["access_token"] = "<REDACTED>"
+    return merged
 
 
 def _send(obj: dict[str, Any]) -> None:
@@ -72,19 +196,37 @@ class _Capture:
             parts = path.lstrip("/").split("/", 1)
             app = parts[0]
             local_path = "/" + parts[1] if len(parts) == 2 else "/"
-            route = next(
-                (r for r in self.routes.get(app, ()) if verb in r.methods and r.path_regex.fullmatch(local_path)),
-                None,
-            )
+            route = None
+            path_params: dict[str, Any] = {}
+            for r in self.routes.get(app, ()):
+                if verb in r.methods:
+                    m = r.path_regex.fullmatch(local_path)
+                    if m is not None:
+                        route = r
+                        path_params = m.groupdict()
+                        break
             if route is None:
                 return original(method, url, *args, **kwargs)
             api = route.name
+            target = _sanitize_target(local_path, path_params)
+            sanitized_params = _sanitize_params(_extract_raw_params(path_params, kwargs))
+            event_idx = len(calls)
             try:
                 resp = original(method, url, *args, **kwargs)
             except Exception:
-                calls.append({"api": f"{app}.{api}", "method": verb, "status": 0})
+                calls.append({
+                    "api": f"{app}.{api}", "method": verb, "status": 0,
+                    "event_index": event_idx, "target": target, "params": sanitized_params,
+                    "ok": False, "rejected": True,
+                })
                 raise
-            calls.append({"api": f"{app}.{api}", "method": verb, "status": int(resp.status_code)})
+            status_code = int(resp.status_code)
+            calls.append({
+                "api": f"{app}.{api}", "method": verb, "status": status_code,
+                "event_index": event_idx, "target": target, "params": sanitized_params,
+                "ok": 200 <= status_code < 300,
+                "rejected": status_code == 0 or status_code >= 400,
+            })
             return resp
 
         with patch.object(self.client, "request", tracked):
@@ -97,6 +239,35 @@ def _step_payload(step_num: int, code: str, output: str, calls: list[dict[str, A
     op = apis[-1] if apis else "python"
     ok = bool(code.strip()) and not output.startswith("Execution failed") and all(200 <= c["status"] < 300 for c in calls)
     obs = output[:2000]
+    if calls:
+        # 严格保留逐次调用顺序、重复、失败及拒绝记录 (禁止去重)
+        actions = [
+            {
+                "step": int(step_num),
+                "event_index": int(c.get("event_index", idx)),
+                "op": str(c["api"]),
+                "target": str(c.get("target", "")),
+                "params": dict(c.get("params", {})),
+                "ok": bool(c.get("ok", 200 <= c["status"] < 300)),
+                "rejected": bool(c.get("rejected", c["status"] == 0 or c["status"] >= 400)),
+            }
+            for idx, c in enumerate(calls)
+        ]
+    elif code.strip():
+        exec_sig = hashlib.sha256(code.encode("utf-8", errors="replace")).hexdigest()[:12]
+        actions = [
+            {
+                "step": int(step_num),
+                "event_index": 0,
+                "op": "python",
+                "target": "",
+                "params": {"exec_sig": exec_sig},
+                "ok": ok,
+                "rejected": not ok,
+            }
+        ]
+    else:
+        actions = []
     return {
         "step": step_num,
         "op": op,
@@ -104,6 +275,7 @@ def _step_payload(step_num: int, code: str, output: str, calls: list[dict[str, A
         "ok": ok,
         "obs": obs,
         "apis": apis,
+        "actions": actions,
         "obs_hash": _obs_hash(obs),
         "done": bool(done),
     }
@@ -143,6 +315,7 @@ class Worker:
             t = Task.load(tid, load_ground_truth=False)
             out.append({
                 "task_id": t.id,
+                "scenario_id": tid.rsplit("_", 1)[0] if "_" in tid else tid,
                 "instruction": str(t.instruction),
                 "metadata": {
                     "supervisor": dict(t.supervisor),
@@ -193,6 +366,7 @@ class Worker:
         return {
             "success": success,
             "reward": float(tracker.pass_percentage) / 100.0,
+            "reward_upper_bound": 1.0,
             "pass_percentage": float(tracker.pass_percentage),
             "passes": int(tracker.pass_count),
             "fails": int(tracker.fail_count),
