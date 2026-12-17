@@ -204,11 +204,13 @@ def test_fifo_watch_and_verified_pending_collision():
     s_pend = Skill("p_1", "s0", [1.0, 0.0], "len(history) == 1", 'action.op == "fix"', "p_hint", status="pending")
     env = _MockEnv()
     llm = _MockLLM()
-    _, t_trig = run_episode(
+    _, watch = run_episode(
         env, TaskInfo("q", "do A"), llm, bmsg, parse_actor_code,
-        verified_skills=[s_ver], e_q=[1.0, 0.0], tau=0.80, max_steps=2, s_watch=s_pend,
+        verified_skills=[s_ver], e_q=[1.0, 0.0], tau=0.80, max_steps=2,
+        pending_skills=[s_pend], s_watch=s_pend,
     )
-    assert t_trig is None  # 同一步正式技能优先, 不碰撞盲锁 pending
+    assert watch.locked_skill is None and watch.t_trig is None  # 同一步正式技能优先, 不碰撞盲锁 pending
+    assert watch.pending_competitions[0]["blocked_by_verified"] == "v_1"
     assert llm.seen_hints == [None, "v_hint"]
 
 
@@ -448,6 +450,131 @@ def test_openai_api_embedder_curl_fallback_no_secret_in_argv(monkeypatch):
     assert np.allclose(np.linalg.norm(vecs, axis=1), 1.0, atol=1e-5)
     assert np.allclose(vecs[0], np.array([0.6, 0.8, 0.0], dtype=np.float32), atol=1e-5)
 
+    assert "sk-secret-embed-key-999" not in str(recorded[0][0])
     # Subsequent uncached batch uses curl directly without calling _get_client again
     vecs2 = emb.encode(["third", "fourth"])
     assert len(recorded) == 2 and vecs2.shape == (2, 3)
+
+
+def test_v2_trigger_first_no_head_blocking_fifo_lock_and_immutable():
+    from cegis_skill.engine import ALGO_V2, _shadow_v1_fifo_eval, run_episode
+
+    bmsg = lambda task, hist, guidance=None: [{"role": "user", "content": json.dumps({"step": len(hist) + 1, "hint_for_this_step_only": guidance})}]
+    # p1: earlier FIFO, similar emb (cos=1.0), never triggers (blocks v1 FIFO head!)
+    # p2: later FIFO, orthogonal emb (cos=0.0 < 0.80), triggers at step 2
+    # p3: earlier than p2, orthogonal emb, triggers at step 3 (must NOT steal lock!)
+    p1 = Skill("p1", "a_1", [1.0, 0.0], "len(history) == 99", 'action.op == "fix"', "h1", created_order=1)
+    p3 = Skill("p3", "b_1", [0.0, 1.0], "len(history) == 2", 'action.op == "fix"', "h3", created_order=2)
+    p2 = Skill("p2", "c_1", [0.0, 1.0], "len(history) == 1", 'action.op == "fix"', "h2", created_order=3)
+
+    env = _MockEnv()
+    llm = _MockLLM()
+    tau_0, watch = run_episode(
+        env, TaskInfo("a_2", "do task"), llm, bmsg, parse_actor_code,
+        verified_skills=[], e_q=[1.0, 0.0], tau=0.80, max_steps=3,
+        pending_skills=[p1, p3, p2], algo_version=ALGO_V2,
+    )
+    assert watch.locked_skill is not None and watch.locked_skill.id == "p2" and watch.t_trig == 2
+    shadow = _shadow_v1_fifo_eval(TaskInfo("a_2", "do task"), tau_0, [p1, p3, p2], [1.0, 0.0], 0.80, watch.locked_skill, watch.t_trig)
+    assert shadow["v1_watch_id"] == "p1" and shadow["missed_by_v1_fifo"] is True
+    assert shadow["miss_reason"] == "v1_head_blocked"
+
+    # Same-step multi-hit: earlier FIFO wins
+    p_a = Skill("p_a", "s1", [0.0, 1.0], "len(history) == 1", 'action.op == "fix"', "ha", created_order=1)
+    p_b = Skill("p_b", "s2", [0.0, 1.0], "len(history) == 1", 'action.op == "fix"', "hb", created_order=2)
+    _, watch_tie = run_episode(
+        env, TaskInfo("x_1", "do"), llm, bmsg, parse_actor_code,
+        verified_skills=[], e_q=[1.0, 0.0], tau=0.80, max_steps=2,
+        pending_skills=[p_b, p_a], algo_version=ALGO_V2,
+    )
+    assert watch_tie.locked_skill.id == "p_a"
+    assert watch_tie.lock_step_hit_ids == ("p_a", "p_b")
+
+    # v2 verified deployment ignores tau gate and ranks by (wins desc, sim desc, id asc)
+    v_low_sim_more_wins = Skill("v_2", "s1", [0.0, 1.0], "len(history) == 1", 'action.op == "fix"', "best", status="verified", wins=3)
+    v_high_sim_less_wins = Skill("v_1", "s2", [1.0, 0.0], "len(history) == 1", 'action.op == "fix"', "less", status="verified", wins=2)
+    llm_eval = _MockLLM()
+    _, watch_v = run_episode(
+        env, TaskInfo("y_1", "do"), llm_eval, bmsg, parse_actor_code,
+        verified_skills=[v_high_sim_less_wins, v_low_sim_more_wins],
+        e_q=[1.0, 0.0], tau=0.80, max_steps=2, algo_version=ALGO_V2,
+    )
+    assert llm_eval.seen_hints == [None, "best"]
+    assert watch_v.verified_injections[0]["skill_id"] == "v_2"
+    assert watch_v.verified_injections[0]["same_scenario"] is False
+
+
+def test_v1_tau_gated_preserved():
+    from cegis_skill.engine import ALGO_V1, run_episode
+
+    bmsg = lambda task, hist, guidance=None: [{"role": "user", "content": json.dumps({"step": len(hist) + 1, "hint_for_this_step_only": guidance})}]
+    v_orth = Skill("v_orth", "s1", [0.0, 1.0], "len(history) == 1", 'action.op == "fix"', "orth", status="verified", wins=5)
+    llm_eval = _MockLLM()
+    _, watch = run_episode(
+        _MockEnv(), TaskInfo("y_1", "do"), llm_eval, bmsg, parse_actor_code,
+        verified_skills=[v_orth], e_q=[1.0, 0.0], tau=0.80, max_steps=2, algo_version=ALGO_V1,
+    )
+    assert llm_eval.seen_hints == [None, None]
+    assert len(watch.verified_injections) == 0
+
+
+def test_v2_diagnostics_backpressure_transfer_and_resume(tmp_path):
+    from cegis_skill.engine import ALGO_V2, summarize_train_ledger
+
+    # scenA_1 fails -> proposes s_001 (triggers only when "scenA" in task, cos=[1,0]!).
+    # scenA_2 (same scenario, cos=1.0, no "scenA" trigger? wait: give trigger `"trig" in task`)
+    class _DiagLLM(_MockLLM):
+        def chat_proposer(self, messages):
+            self.prop_calls += 1
+            obj = {
+                "abstain": False,
+                "trigger_py": '"trig" in task and len(history) == 1',
+                "match_py": 'action.op == "fix"',
+                "guidance": "do fix",
+            }
+            return LLMResponse(json.dumps(obj), "t", "mock", 20, 10, 5, 0.01, finish_reason="stop")
+
+    class _PartialEnv(_MockEnv):
+        def evaluate(self):
+            ops = [s.op for s in self.steps]
+            if self.task_id == "scenA_1":
+                return (0.6 if "fix" in ops else 0.2), False, {}  # partial reward gain, NOT full flip
+            won = "fix" in ops
+            return (1.0 if won else 0.0), won, {}
+
+    tasks = [
+        TaskInfo("scenA_1", "trig source"),          # fails -> synth partial gain -> s_001 enters pending
+        TaskInfo("scenA_2", "no keyword same"),      # fails, cos=1.0 -> backpressured untriggered!
+        TaskInfo("scenB_1", "trig cross scenario"),  # cos=0.0 -> v2 triggers s_001 -> cross-scenario causal win! (v1 misses!)
+    ]
+    vec_map = {"trig source": [1.0, 0.0], "no keyword same": [1.0, 0.0], "trig cross scenario": [0.0, 1.0]}
+    emb = lambda xs: np.asarray([vec_map[x] for x in xs], dtype=np.float32)
+    bmsg = lambda task, hist, guidance=None: [{"role": "user", "content": json.dumps({"step": len(hist) + 1, "hint_for_this_step_only": guidance})}]
+
+    ckpt = tmp_path / "v2_ckpt"
+    run_stage1_train(
+        tasks[:2], _PartialEnv(), _DiagLLM(), emb, bmsg, parse_actor_code,
+        tau=0.80, r_max=1, n_pair=4, k_win=2, max_steps=2, algo_version=ALGO_V2, checkpoint_dir=ckpt,
+    )
+    v, p, s, ledger = run_stage1_train(
+        tasks, _PartialEnv(), _DiagLLM(), emb, bmsg, parse_actor_code,
+        tau=0.80, r_max=1, n_pair=4, k_win=2, max_steps=2, algo_version=ALGO_V2, checkpoint_dir=ckpt,
+    )
+    summ = summarize_train_ledger(v, p, s, ledger)
+    # scenA_1: partial gain (0.2 -> 0.6); scenB_1: cos=0.0 so bp_remaining is empty -> also synthesizes full flip (0.0 -> 1.0)
+    assert summ["source_causal_wins"] == 2
+    assert summ["source_full_success_flips"] == 1
+    assert summ["source_partial_reward_gains"] == 1
+    assert summ["backpressured_by_untriggered_similar_pending"]["count"] == 1
+    assert summ["backpressured_by_untriggered_similar_pending"]["cases"][0]["task_id"] == "scenA_2"
+    assert summ["transfer_breakdown"]["cross_scenario"]["pairs"] == 1
+    assert summ["transfer_breakdown"]["cross_scenario"]["causal_wins"] == 1
+    assert summ["transfer_breakdown"]["same_scenario"]["pairs"] == 0
+    # Corrected denominator: 2 tasks had non-empty pending (scenA_2, scenB_1), only 1 triggered -> 0.5 (NOT 1.0!)
+    assert summ["task_trigger_rate_given_pending"] == pytest.approx(0.5)
+    assert summ["skill_opportunity_trigger_rate"] == pytest.approx(0.5)
+    assert summ["v1_fifo_shadow_summary"]["missed_by_v1_fifo_total"] == 1
+    assert summ["v1_fifo_shadow_summary"]["missed_due_to_no_tau_neighbor"] == 1
+    assert summ["skill_lifecycles"][0]["observable_future_tasks"] == 2
+    assert summ["skill_lifecycles"][0]["triggered_count"] == 1
+    assert summ["skill_lifecycles"][0]["cross_scenario_wins"] == 1

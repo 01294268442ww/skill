@@ -74,11 +74,11 @@ $$s = (\mathbf{e}_s,\ c_s,\ g_s)$$
 
 当第 $r$ 道训练题 $q_r$ 到达时，系统按顺序严格走完 **3.1 → 3.2 → 3.3** 三步：
 
-### 3.1 主跑、「单目标 FIFO 盲锁」与前缀强制重放（`ReplayAndBranch`）
+### 3.1 主跑、「按步触发 FIFO 盲锁」与前缀强制重放（`ReplayAndBranch`）
 
-1. **每题仅算 1 次嵌入，至多盯 1 条待验技能（$O(1)$ 防爆炸）**：题目 $q_r$ 到达时，**只在开头计算 1 次**任务嵌入 $\mathbf{e}(q_r)$，在 CPU 上从 $\mathcal{L}_{\text{pend}}$ 筛出满足 $\cos(\mathbf{e}(q_r), \mathbf{e}_s) \ge \tau$ 的待验技能；若存在多条（如邻域边缘重叠），**仅选最早入库的 1 条（FIFO）作为本题唯一监听目标 $s_{\text{watch}}$**。因此无论库有多大，**每道训练题额外反事实上限永远严格 $\le 1$ 条**。
-2. **主跑与途中盲锁（彻底消除事后挑题偏差）**：底座策略 $\pi$（DeepSeek V4.1 非思考）只携带正式库 $\mathcal{L}_{\text{ver}}$ 正常跑完题目 $q_r$，得到**基线轨迹** $\tau^{\emptyset}$ 与官方终局奖励 $R(\tau^{\emptyset}) \in [0, 1]$。跑的过程中每步顺手跑 1 行 Python `s_watch.c(h_{t-1})`：
-   - **此时任务尚未结束，完全不知道最终奖励是 0 还是 1**——一旦命中（且该步没有正式库技能注入），当场记录首次触发步 $t_{\text{trig}}$，盲锁本题为 $s_{\text{watch}}$ 的一次考核。
+> **Stage 1 v2 修订说明（`stage1_v2_trigger_first`，保留 `stage1_v1_tau_gated` 作消融）**：在 24 题 `v1` 预实验（`Qwen3-Embedding-4B`）中，原开题固定单候选 FIFO 策略使 `s_006` 独占 `8/11` 次盯防却 `0` 触发。`v2` 仅做两项最小改动：① **Trigger-first 盲锁与部署**：待验验证和正式部署均取消 embedding 硬门槛，每步动作执行前扫描可见历史，首个命中且无正式技能碰撞的步骤按 FIFO 锁定唯一候选（锁定后不可变更，每题至多 1 次跨题分叉，正式部署仍按 `(wins 降序, sim 降序, id 升序)` 排序）；② **Proposer 泛化约束与预算**：保持 `reasoning_effort=medium`，`max_tokens` 提至 `16384`，要求 `trigger_py` 优先依赖可复用 API/状态/错误类型，`guidance`/`match_py` 禁止硬编码实例值。合成反压（`τ=0.80`）、`n=4, k=2, R_max=3` 及归因准入规则全部不变。
+
+1. **每题仅算 1 次嵌入，按步扫描待验库盲锁唯一目标（$O(1)$ 反事实上限）**：题目 $q_r$ 到达时仅在开头算 1 次 $\mathbf{e}(q_r)$（供合成反压与排序使用）。主跑过程中每步动作执行前基于 $h_{t-1}$ 按 FIFO 扫描 $\mathcal{L}_{\text{pend}}$（`v1` 消融仅盯开题余弦 $\ge \tau$ 的最早 1 条），首个存在命中且无正式技能注入的步骤即锁定最早命中的唯一候选 $s_{\text{watch}}$ 与 $t_{\text{trig}}$；**锁定后绝不换人，每题额外反事实上限严格 $\le 1$ 条**。
 3. **前缀程序强制重放（`ReplayAndBranch`，0 次前序 LLM 调用）**：基线轨跑完后，不从第 0 步重新调大模型重跑，而是：
    - 重置环境至 $q_r$ 初态，**由程序直接顺序重放基线前 $t_{\text{trig}}-1$ 步的动作 $a_1, \dots, a_{t_{\text{trig}}-1}$**（**0 次前序 LLM Token**，并核对观察哈希确认前缀 100% 一致；对带 LLM 模拟顾客的环境如 τ²-bench，则重放前 $t_{\text{trig}}-1$ 步确定性工具调用并直接复用已录对话前缀）；
    - **到第 $t_{\text{trig}}$ 步时，把 $g_s$ 的自然语言提示临时塞进 Prompt 一次**，由底座模型 $\pi$ 自己读完后生成第 $t_{\text{trig}}$ 步动作并续跑完后缀，得到实验轨迹 $\tau^{+s}$。
@@ -165,7 +165,9 @@ $$\operatorname{Synthesize}(q_r) = \mathbb{I}\Big[\,R(\tau^{\emptyset}) < \theta
 
 在每道未见测试题 $q$ 开头算 1 次嵌入 $\mathbf{e}(q)$，之后每步 $t$ 用不到 1 毫秒纯 Python 算出本步可触发集合：
 
-$$\mathcal{A}_t = \big\{\,s = (\mathbf{e}_s, c_s, g_s) \in \mathcal{L}_{\text{ver}} \;\big|\; \cos\!\big(\mathbf{e}(q),\ \mathbf{e}_s\big) \ge \tau \;\land\; c_s(h_{t-1}) = 1 \;\land\; s \text{ 在本局尚未触发过}\,\big\} \tag{5}$$
+$$\mathcal{A}_t = \big\{\,s = (\mathbf{e}_s, c_s, g_s) \in \mathcal{L}_{\text{ver}} \;\big|\; c_s(h_{t-1}) = 1 \;\land\; s \text{ 在本局尚未触发过}\,\big\} \tag{5}$$
+
+> *注：在 `stage1_v2_trigger_first` 中已取消部署侧 $\cos(\mathbf{e}(q), \mathbf{e}_s) \ge \tau$ 硬门槛，嵌入相似度仅作为 Eq. (6) 的排序键；原 `stage1_v1_tau_gated` 保留为消融选项。*
 
 **符号就地说明（Eq. 5）**：
 - $\mathcal{A}_t$：**从哪来** = 本式筛选结果；**怎么算** = 扫一遍已转正正式库 $\mathcal{L}_{\text{ver}}$，只保留同时过三关的技能——① 属于同类任务（余弦 $\ge \tau=0.80$）；② 大模型生成的安全 Python 触发条件成立（$c_s(h_{t-1})=1$）；③ **本局还没触发过**（每条技能每局至多触发 1 次，天然防死循环，无需额外冷却超参）；**怎么用** = 送入 Eq. (6) 决定本步注不注入。

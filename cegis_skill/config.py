@@ -144,7 +144,7 @@ def load_llm_config(env_file: str | Path | None = None) -> LLMConfig:
         proposer=ModelConfig(
             model=_env("PROPOSER_MODEL", "deepseek-v4.1-flash"),
             reasoning_effort=_env_opt("PROPOSER_REASONING_EFFORT", "medium"),
-            max_tokens=int(_env("PROPOSER_MAX_TOKENS", "8192")),
+            max_tokens=int(_env("PROPOSER_MAX_TOKENS", "16384")),
             temperature=None,
         ),
         timeout_s=float(_env("REQUEST_TIMEOUT_S", "120")),

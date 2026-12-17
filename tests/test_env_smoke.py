@@ -50,6 +50,7 @@ def test_request_kwargs_reasoning_effort(monkeypatch, tmp_path):
     assert a_kw["reasoning_effort"] == "none"
     assert a_kw["temperature"] == 0.0
     assert p_kw["reasoning_effort"] == "medium"
+    assert p_kw["max_tokens"] == 16384
     assert "temperature" not in p_kw
 
     monkeypatch.setenv("ACTOR_REASONING_EFFORT", "")

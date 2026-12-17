@@ -14,6 +14,8 @@ from cegis_skill.attribution import compute_fcr
 from cegis_skill.config import load_llm_config, load_stage_config
 from cegis_skill.embedder import build_embedder
 from cegis_skill.engine import (
+    ALGO_V1,
+    ALGO_V2,
     attribute_pair,
     first_trigger_step,
     propose_skill,
@@ -310,14 +312,16 @@ def run_train_only(args: argparse.Namespace) -> None:
             train_tasks, env, llm, embedder.encode, build_actor_messages, parse_actor_code,
             tau=stage_cfg.tau, r_max=stage_cfg.r_max, n_pair=stage_cfg.n_pair, k_win=stage_cfg.k_win,
             max_steps=args.max_steps, outcome_only=(args.arm == "outcome_only"),
-            checkpoint_dir=out_dir,
+            algo_version=args.algo_version, checkpoint_dir=out_dir,
         )
         summary = {
             "mode": "train-only",
             "arm": args.arm,
+            "algo_version": args.algo_version,
             "split": "train",
             "requested_num_train": len(train_tasks),
             "llm_config": llm_cfg.masked(),
+            "embed_config": stage_cfg.embed.masked(args.embed_backend),
             "stage_config": {
                 "tau": stage_cfg.tau, "r_max": stage_cfg.r_max,
                 "n_pair": stage_cfg.n_pair, "k_win": stage_cfg.k_win,
@@ -357,7 +361,7 @@ def run_arm(args: argparse.Namespace) -> None:
                 train_tasks, env, llm, embedder.encode, build_actor_messages, parse_actor_code,
                 tau=stage_cfg.tau, r_max=stage_cfg.r_max, n_pair=stage_cfg.n_pair, k_win=stage_cfg.k_win,
                 max_steps=args.max_steps, outcome_only=(args.arm == "outcome_only"),
-                checkpoint_dir=out_dir / "train_ckpt",
+                algo_version=args.algo_version, checkpoint_dir=out_dir / "train_ckpt",
             )
             t_train = ledger.t_train
 
@@ -365,10 +369,11 @@ def run_arm(args: argparse.Namespace) -> None:
         trajs, t_deploy = run_eval_frozen(
             eval_tasks, env, llm, embedder.encode, build_actor_messages, parse_actor_code,
             verified_skills=verified, tau=stage_cfg.tau, max_steps=eval_max_steps,
-            use_step0_static=args.step0_static,
+            algo_version=args.algo_version, use_step0_static=args.step0_static,
         )
         summary = {
             "arm": args.arm,
+            "algo_version": args.algo_version,
             "eval_split": args.eval_split,
             "llm_config": llm_cfg.masked(),
             "t_train": t_train,
@@ -398,6 +403,7 @@ def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--mode", choices=["smoke", "neighbor-audit", "train-only", "arm"], default="smoke")
     p.add_argument("--arm", choices=["no_memory", "vanilla_ib", "outcome_only", "ours_stage1"], default="ours_stage1")
+    p.add_argument("--algo-version", choices=[ALGO_V1, ALGO_V2], default=ALGO_V2)
     p.add_argument("--run-name", required=True)
     p.add_argument("--num-tasks", type=int, default=6)
     p.add_argument("--max-synth-tasks", type=int, default=2)
