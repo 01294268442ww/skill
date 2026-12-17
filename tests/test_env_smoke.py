@@ -75,3 +75,29 @@ def test_local_embedder_offline():
     assert v.shape == (3, 384)
     assert np.allclose(np.linalg.norm(v, axis=1), 1.0, atol=1e-4)
     assert cos(v[0], v[1]) > cos(v[0], v[2])
+
+
+def test_embed_config_masks_secrets(monkeypatch, tmp_path):
+    for k in ("EMBED_BACKEND", "EMBED_URL", "EMBED_API_KEY", "EMBED_MODEL"):
+        monkeypatch.delenv(k, raising=False)
+    empty_env = tmp_path / "empty.env"
+    empty_env.write_text("")
+    s_local = load_stage_config(empty_env)
+    assert s_local.embed.resolved_backend("auto") == "local"
+    assert s_local.embed.masked()["api_key"] == "empty"
+
+    monkeypatch.setenv("EMBED_URL", "https://embed-secret.example/v1")
+    monkeypatch.setenv("EMBED_API_KEY", "sk-or-SECRET-EMBED-KEY")
+    monkeypatch.setenv("EMBED_MODEL", "nvidia/nemotron-3.5-embed-8b:free")
+    s_api = load_stage_config(empty_env)
+    shown = repr(s_api) + str(s_api.embed.masked())
+    assert "SECRET-EMBED-KEY" not in shown and "embed-secret.example" not in shown
+    assert s_api.embed.resolved_backend("auto") == "api"
+    assert s_api.embed.resolved_backend("local") == "local"
+    assert s_api.embed.masked() == {
+        "backend": "api",
+        "configured_backend": "auto",
+        "model": "nvidia/nemotron-3.5-embed-8b:free",
+        "api_url": "set",
+        "api_key": "set",
+    }

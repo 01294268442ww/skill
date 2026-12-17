@@ -12,7 +12,7 @@ import numpy as np
 
 from cegis_skill.attribution import compute_fcr
 from cegis_skill.config import load_llm_config, load_stage_config
-from cegis_skill.embedder import LocalMiniLMEmbedder
+from cegis_skill.embedder import build_embedder
 from cegis_skill.engine import (
     attribute_pair,
     first_trigger_step,
@@ -40,7 +40,7 @@ def run_smoke(args: argparse.Namespace) -> None:
     out_dir = stage_cfg.runs_dir / args.run_name
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    embedder = LocalMiniLMEmbedder(stage_cfg.embed_model_path)
+    embedder = build_embedder(stage_cfg, args.embed_backend)
     llm = ProxyLLMClient(llm_cfg)
     env = AppWorldClient(allowed_splits=_TRAIN_ONLY)
     try:
@@ -160,7 +160,7 @@ def run_neighbor_audit(args: argparse.Namespace) -> None:
     stage_cfg = load_stage_config()
     out_dir = stage_cfg.runs_dir / args.run_name
     out_dir.mkdir(parents=True, exist_ok=True)
-    embedder = LocalMiniLMEmbedder(stage_cfg.embed_model_path)
+    embedder = build_embedder(stage_cfg, args.embed_backend)
     env = AppWorldClient(allowed_splits=_TRAIN_ONLY)
     try:
         tasks = env.load_split("train")
@@ -168,6 +168,7 @@ def run_neighbor_audit(args: argparse.Namespace) -> None:
         env.close()
 
     vecs = embedder.encode([t.instruction for t in tasks])
+    embed_dim = int(vecs.shape[1]) if vecs.ndim == 2 else 0
     sims = vecs @ vecs.T
     n = len(tasks)
     tau = stage_cfg.tau
@@ -188,12 +189,30 @@ def run_neighbor_audit(args: argparse.Namespace) -> None:
 
     prefixes = [t.task_id.split("_")[0] for t in tasks]
     same_scen = [float(sims[i, j]) for i in range(n) for j in range(i + 1, n) if prefixes[i] == prefixes[j]]
-    diff_scen = [float(sims[i, j]) for i in range(n) for j in range(i + 1, n) if prefixes[i] != prefixes[j]]
-    cross_ge_tau = [
-        {"a": tasks[i].task_id, "b": tasks[j].task_id, "sim": round(float(sims[i, j]), 4)}
+    diff_scen_pairs = [
+        (float(sims[i, j]), i, j)
         for i in range(n) for j in range(i + 1, n)
-        if prefixes[i] != prefixes[j] and float(sims[i, j]) >= tau
+        if prefixes[i] != prefixes[j]
     ]
+    diff_scen = [s for s, _, _ in diff_scen_pairs]
+    diff_scen_pairs.sort(key=lambda x: x[0], reverse=True)
+    top_cross_pairs = [
+        {
+            "a": tasks[i].task_id,
+            "b": tasks[j].task_id,
+            "sim": round(s, 4),
+            "a_instr": tasks[i].instruction[:140],
+            "b_instr": tasks[j].instruction[:140],
+        }
+        for s, i, j in diff_scen_pairs[:10]
+    ]
+    cross_ge_tau = [
+        {"a": tasks[i].task_id, "b": tasks[j].task_id, "sim": round(s, 4)}
+        for s, i, j in diff_scen_pairs
+        if s >= tau
+    ]
+    same_med = float(np.median(same_scen)) if same_scen else 0.0
+    diff_med = float(np.median(diff_scen)) if diff_scen else 0.0
 
     ref_thresholds = {}
     for ref_tau in (0.80, 0.70, 0.60, 0.50):
@@ -217,6 +236,8 @@ def run_neighbor_audit(args: argparse.Namespace) -> None:
         "tau": tau,
         "n_pair": n_pair,
         "k_win": stage_cfg.k_win,
+        "embed_config": stage_cfg.embed.masked(args.embed_backend),
+        "embed_dim": embed_dim,
         "embed_model_path": stage_cfg.embed_model_path,
         "summary": {
             "max_future_neighbors": max(future_counts) if future_counts else 0,
@@ -239,13 +260,18 @@ def run_neighbor_audit(args: argparse.Namespace) -> None:
             "same_scenario_pairs": len(same_scen),
             "same_scenario_ge_tau_ratio": sum(x >= tau for x in same_scen) / max(1, len(same_scen)),
             "same_scenario_min_med_max": [
-                round(min(same_scen), 4), round(float(np.median(same_scen)), 4), round(max(same_scen), 4)
+                round(min(same_scen), 4), round(same_med, 4), round(max(same_scen), 4)
             ] if same_scen else [],
             "diff_scenario_pairs": len(diff_scen),
+            "diff_scenario_min_med_max": [
+                round(min(diff_scen), 4), round(diff_med, 4), round(max(diff_scen), 4)
+            ] if diff_scen else [],
+            "median_separation": round(same_med - diff_med, 4),
             "diff_scenario_ge_tau_count": len(cross_ge_tau),
             "diff_scenario_ge_tau_ratio": len(cross_ge_tau) / max(1, len(diff_scen)),
             "diff_scenario_max": round(max(diff_scen), 4) if diff_scen else 0.0,
             "cross_scenario_ge_tau_pairs": cross_ge_tau,
+            "top_cross_scenario_pairs": top_cross_pairs,
         },
         "sim_percentiles": {
             str(p): round(float(np.percentile(upper, p)), 4) for p in (50, 75, 90, 95, 98, 99, 99.5, 100)
@@ -259,8 +285,13 @@ def run_neighbor_audit(args: argparse.Namespace) -> None:
         "saved": str(out_path),
         "n_train": n,
         "tau": tau,
+        "embed_config": report["embed_config"],
+        "embed_dim": embed_dim,
         "summary": report["summary"],
-        "scenario_structure": {k: v for k, v in report["scenario_structure"].items() if k != "cross_scenario_ge_tau_pairs"},
+        "scenario_structure": {
+            k: v for k, v in report["scenario_structure"].items()
+            if k not in ("cross_scenario_ge_tau_pairs", "top_cross_scenario_pairs")
+        },
     }, ensure_ascii=False), flush=True)
 
 
@@ -270,7 +301,7 @@ def run_train_only(args: argparse.Namespace) -> None:
     stage_cfg = load_stage_config()
     out_dir = stage_cfg.runs_dir / args.run_name
     out_dir.mkdir(parents=True, exist_ok=True)
-    embedder = LocalMiniLMEmbedder(stage_cfg.embed_model_path)
+    embedder = build_embedder(stage_cfg, args.embed_backend)
     llm = ProxyLLMClient(llm_cfg)
     env = AppWorldClient(allowed_splits=_TRAIN_ONLY)
     try:
@@ -311,7 +342,7 @@ def run_arm(args: argparse.Namespace) -> None:
     stage_cfg = load_stage_config()
     out_dir = stage_cfg.runs_dir / args.run_name
     out_dir.mkdir(parents=True, exist_ok=True)
-    embedder = LocalMiniLMEmbedder(stage_cfg.embed_model_path)
+    embedder = build_embedder(stage_cfg, args.embed_backend)
     llm = ProxyLLMClient(llm_cfg)
     env = AppWorldClient()
     try:
@@ -375,6 +406,7 @@ def main() -> None:
     p.add_argument("--num-eval", type=int, default=57)
     p.add_argument("--max-steps", type=int, default=20)
     p.add_argument("--vanilla-ib-steps", type=int, default=30)
+    p.add_argument("--embed-backend", choices=["auto", "local", "api"], default="auto")
     p.add_argument("--step0-static", action="store_true")
     args = p.parse_args()
     if args.mode == "smoke":

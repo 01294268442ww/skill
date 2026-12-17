@@ -351,3 +351,103 @@ def test_real_appworld_worker_replay_prefix():
         assert first_trigger_step('history and history[-1].op == "api_docs.show_app_descriptions"', tasks[0].instruction, replayed_steps) == 2
     finally:
         client.close()
+
+
+def test_openai_api_embedder_normalizes_batches_and_caches():
+    from types import SimpleNamespace
+    from cegis_skill.embedder import OpenAIAPIEmbedder
+
+    calls = []
+
+    class _FakeEmbeddings:
+        def create(self, model, input, encoding_format):
+            calls.append((model, list(input), encoding_format))
+            # Return items in reverse order with non-unit norms to verify sorting & L2 norm
+            data = []
+            for idx, txt in reversed(list(enumerate(input))):
+                base = float(len(txt) + 1)
+                data.append(SimpleNamespace(index=idx, embedding=[3.0 * base, 4.0 * base, 0.0]))
+            return SimpleNamespace(data=data)
+
+    fake_client = SimpleNamespace(embeddings=_FakeEmbeddings())
+    emb = OpenAIAPIEmbedder(
+        "https://secret-embed.example/v1",
+        "sk-secret-embed-key",
+        "fake-embed-model",
+        batch_size=2,
+        client=fake_client,
+    )
+    vecs = emb.encode(["a", "bb", "ccc", "dddd", "eeeee"])
+    assert len(calls) == 3  # 5 items / batch_size 2 -> 3 calls
+    assert vecs.shape == (5, 3)
+    assert np.allclose(np.linalg.norm(vecs, axis=1), 1.0, atol=1e-5)
+    assert np.allclose(vecs[0], np.array([0.6, 0.8, 0.0], dtype=np.float32), atol=1e-5)
+
+    # Repeat call hits cache with 0 extra API calls
+    vecs2 = emb.encode(["ccc", "a"])
+    assert len(calls) == 3
+    assert np.allclose(vecs2[0], vecs[2]) and np.allclose(vecs2[1], vecs[0])
+
+    # Secret redaction on API error
+    class _FailEmbeddings:
+        def create(self, **kwargs):
+            raise RuntimeError("bad auth sk-secret-embed-key at https://secret-embed.example/v1")
+
+    emb_fail = OpenAIAPIEmbedder(
+        "https://secret-embed.example/v1",
+        "sk-secret-embed-key",
+        "fake-embed-model",
+        max_retries=1,
+        client=SimpleNamespace(embeddings=_FailEmbeddings()),
+    )
+    with pytest.raises(RuntimeError) as exc_info:
+        emb_fail.encode(["hello"])
+    msg = str(exc_info.value)
+    assert "sk-secret-embed-key" not in msg and "secret-embed.example" not in msg
+    assert "<EMBED_KEY>" in msg and "<EMBED_URL>" in msg
+
+
+def test_openai_api_embedder_curl_fallback_no_secret_in_argv(monkeypatch):
+    import subprocess
+    from types import SimpleNamespace
+    from cegis_skill.embedder import OpenAIAPIEmbedder
+
+    recorded = []
+
+    def _fake_run(cmd, input, capture_output, text):
+        recorded.append((list(cmd), input))
+        body = json.dumps({
+            "data": [
+                {"index": 1, "embedding": [0.0, 3.0, 4.0]},
+                {"index": 0, "embedding": [3.0, 4.0, 0.0]},
+            ]
+        })
+        return SimpleNamespace(returncode=0, stdout=body + "\n__HTTP_STATUS__:200", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    emb = OpenAIAPIEmbedder(
+        "https://secret-embed.example/v1",
+        "sk-secret-embed-key-999",
+        "Qwen/Qwen3-Embedding-4B",
+        max_retries=1,
+    )
+    # Force fallback via connection error on first _get_client call
+    def _boom():
+        raise RuntimeError("Connection error.")
+
+    monkeypatch.setattr(emb, "_get_client", _boom)
+    vecs = emb.encode(["first", "second"])
+    assert emb._prefer_curl is True
+    assert len(recorded) == 1
+    cmd, stdin_cfg = recorded[0]
+    assert all("sk-secret-embed-key-999" not in arg for arg in cmd)
+    assert all("secret-embed.example" not in arg for arg in cmd)
+    assert "Authorization: Bearer sk-secret-embed-key-999" in stdin_cfg
+    assert "https://secret-embed.example/v1/embeddings" in stdin_cfg
+    assert vecs.shape == (2, 3)
+    assert np.allclose(np.linalg.norm(vecs, axis=1), 1.0, atol=1e-5)
+    assert np.allclose(vecs[0], np.array([0.6, 0.8, 0.0], dtype=np.float32), atol=1e-5)
+
+    # Subsequent uncached batch uses curl directly without calling _get_client again
+    vecs2 = emb.encode(["third", "fourth"])
+    assert len(recorded) == 2 and vecs2.shape == (2, 3)

@@ -81,6 +81,37 @@ class LLMConfig:
 
 
 @dataclass(frozen=True)
+class EmbedConfig:
+    """Embedding 后端配置: 支持本地离线 MiniLM 或 OpenAI 兼容远程 API (绝不暴露密钥)。"""
+
+    backend: str
+    model_path: str
+    api_url: str = field(default="", repr=False)
+    api_key: str = field(default="", repr=False)
+    api_model: str = ""
+
+    def resolved_backend(self, override: str | None = None) -> str:
+        choice = (override or self.backend or "auto").strip().lower()
+        if choice == "api":
+            return "api"
+        if choice == "local":
+            return "local"
+        if self.api_url and self.api_key and self.api_model:
+            return "api"
+        return "local"
+
+    def masked(self, override: str | None = None) -> dict:
+        rb = self.resolved_backend(override)
+        return {
+            "backend": rb,
+            "configured_backend": self.backend,
+            "model": self.api_model if rb == "api" else self.model_path,
+            "api_url": "set" if self.api_url else "empty",
+            "api_key": "set" if self.api_key else "empty",
+        }
+
+
+@dataclass(frozen=True)
 class StageConfig:
     """方案核心超参 (docs/spec.md §7.1) 与路径。"""
 
@@ -90,6 +121,9 @@ class StageConfig:
     k_win: int
     embed_model_path: str
     runs_dir: Path
+    embed: EmbedConfig = field(
+        default_factory=lambda: EmbedConfig(backend="local", model_path="/root/ww/models/paraphrase-multilingual-MiniLM-L12-v2")
+    )
 
 
 def load_env(env_file: str | Path | None = None) -> None:
@@ -122,11 +156,20 @@ def load_llm_config(env_file: str | Path | None = None) -> LLMConfig:
 def load_stage_config(env_file: str | Path | None = None) -> StageConfig:
     load_env(env_file)
     runs = Path(_env("RUNS_DIR", "runs"))
+    model_path = _env("EMBED_MODEL_PATH", "/root/ww/models/paraphrase-multilingual-MiniLM-L12-v2")
+    embed_cfg = EmbedConfig(
+        backend=_env("EMBED_BACKEND", "auto").lower() or "auto",
+        model_path=model_path,
+        api_url=_env("EMBED_URL"),
+        api_key=_env("EMBED_API_KEY"),
+        api_model=_env("EMBED_MODEL"),
+    )
     return StageConfig(
         tau=float(_env("TAU", "0.80")),
         r_max=int(_env("R_MAX", "3")),
         n_pair=int(_env("N_PAIR", "4")),
         k_win=int(_env("K_WIN", "2")),
-        embed_model_path=_env("EMBED_MODEL_PATH", "/root/ww/models/paraphrase-multilingual-MiniLM-L12-v2"),
+        embed_model_path=model_path,
         runs_dir=runs if runs.is_absolute() else REPO_ROOT / runs,
+        embed=embed_cfg,
     )
