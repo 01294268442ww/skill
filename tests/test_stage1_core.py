@@ -578,3 +578,60 @@ def test_v2_diagnostics_backpressure_transfer_and_resume(tmp_path):
     assert summ["skill_lifecycles"][0]["observable_future_tasks"] == 2
     assert summ["skill_lifecycles"][0]["triggered_count"] == 1
     assert summ["skill_lifecycles"][0]["cross_scenario_wins"] == 1
+
+
+def test_appworld_client_close_kills_on_timeout():
+    import subprocess
+
+    class _HungProc:
+        def __init__(self):
+            self.wait_calls = 0
+            self.killed = False
+
+        def poll(self):
+            return None
+
+        def kill(self):
+            self.killed = True
+
+        def wait(self, timeout=10):
+            self.wait_calls += 1
+            if self.wait_calls == 1:
+                raise subprocess.TimeoutExpired(cmd="fake", timeout=timeout)
+            return -9
+
+    client = object.__new__(AppWorldClient)
+    proc = _HungProc()
+    client._proc = proc
+    client._rpc = lambda payload: {"ok": True}
+    client.close()
+    assert proc.killed is True and proc.wait_calls == 2
+
+
+def test_pool_evolution_and_ceiling_split_analytics():
+    from cegis_skill.engine import compute_pool_evolution, summarize_pair_ceiling_split
+
+    events = [
+        {"task_id": "t1", "r0": 0.5, "synthesis": [{"W_h": 1}]},  # reconstructed: p=1,v=0,s=0
+        {"task_id": "t2", "r0": 1.0, "pair": {"valid": True, "W_s": 0, "L_s": 0, "W_out": 0, "full_success_flip": False}},  # ceiling tie
+        {"task_id": "t3", "r0": 0.5, "pair": {"valid": True, "W_s": 1, "L_s": 0, "W_out": 1, "full_success_flip": True, "decision": "verified"}, "pool_counts": {"pending": 0, "verified": 1, "suppressed": 0}},
+        {"task_id": "t4", "r0": 1.0, "pair": {"valid": True, "W_s": 0, "L_s": 1, "W_out": 0, "full_success_flip": False}, "synthesis": [{"W_h": 1}], "pool_counts": {"pending": 1, "verified": 1, "suppressed": 0}},
+        {"task_id": "t5", "r0": 0.2, "pair": {"valid": True, "W_s": 0, "L_s": 0, "W_out": 1, "full_success_flip": False}},  # non-ceiling FC
+    ]
+    curve = compute_pool_evolution(events)
+    assert [(c["pending"], c["verified"], c["suppressed"]) for c in curve] == [
+        (1, 0, 0),
+        (1, 0, 0),
+        (0, 1, 0),
+        (1, 1, 0),
+        (1, 1, 0),
+    ]
+    split = summarize_pair_ceiling_split(events, theta_win=1.0)
+    assert split["baseline_ceiling"] == {
+        "pairs": 2, "causal_wins": 0, "full_success_flips": 0,
+        "confirmed_harms": 1, "false_credits": 0, "ties": 1, "fcr": None,
+    }
+    assert split["baseline_non_ceiling"] == {
+        "pairs": 2, "causal_wins": 1, "full_success_flips": 1,
+        "confirmed_harms": 0, "false_credits": 1, "ties": 0, "fcr": pytest.approx(0.5),
+    }

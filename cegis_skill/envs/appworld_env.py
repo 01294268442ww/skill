@@ -178,5 +178,8 @@ class AppWorldClient:
                 self._rpc({"cmd": "close"})
             except Exception:
                 self._proc.kill()
-            finally:
+            try:
+                self._proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self._proc.kill()
                 self._proc.wait(timeout=10)

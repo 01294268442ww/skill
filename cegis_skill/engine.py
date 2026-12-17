@@ -506,6 +506,63 @@ class RunLedger:
     skill_lifecycles: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
+def compute_pool_evolution(events: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """逐题技能库演化曲线: 若日志已有 pool_counts 则直读, 否则从 synth/decision 确定性重建。"""
+    p = v = s = 0
+    curve: list[dict[str, Any]] = []
+    for idx, e in enumerate(events):
+        pc = e.get("pool_counts")
+        if isinstance(pc, dict):
+            p = int(pc["pending"])
+            v = int(pc["verified"])
+            s = int(pc["suppressed"])
+        else:
+            pair = e.get("pair")
+            if pair and pair.get("decision") == "verified":
+                p = max(0, p - 1)
+                v += 1
+            elif pair and pair.get("decision") == "suppressed":
+                p = max(0, p - 1)
+                s += 1
+            if any(a.get("W_h") == 1 for a in e.get("synthesis", [])):
+                p += 1
+        curve.append({"index": idx, "task_id": e["task_id"], "pending": p, "verified": v, "suppressed": s})
+    return curve
+
+
+def summarize_pair_ceiling_split(events: Sequence[dict[str, Any]], *, theta_win: float = 1.0) -> dict[str, dict[str, Any]]:
+    """按基线是否满分 (r0 >= theta_win vs r0 < theta_win) 拆分跨题有效配对统计。"""
+    def _agg(rows: list[dict[str, Any]]) -> dict[str, Any]:
+        pairs = len(rows)
+        wins = sum(1 for p in rows if p.get("W_s") == 1)
+        flips = sum(1 for p in rows if p.get("full_success_flip"))
+        harms = sum(1 for p in rows if p.get("L_s") == 1)
+        fcs = sum(1 for p in rows if p.get("W_out") == 1 and p.get("W_s") == 0)
+        denom = sum(1 for p in rows if p.get("W_out") == 1)
+        return {
+            "pairs": pairs,
+            "causal_wins": wins,
+            "full_success_flips": flips,
+            "confirmed_harms": harms,
+            "false_credits": fcs,
+            "ties": pairs - wins - harms - fcs,
+            "fcr": (fcs / denom) if denom > 0 else None,
+        }
+
+    ceil_rows = [
+        e["pair"] for e in events
+        if e.get("pair") and e["pair"].get("valid") and float(e.get("r0", 0.0)) >= theta_win
+    ]
+    non_ceil_rows = [
+        e["pair"] for e in events
+        if e.get("pair") and e["pair"].get("valid") and float(e.get("r0", 0.0)) < theta_win
+    ]
+    return {
+        "baseline_ceiling": _agg(ceil_rows),
+        "baseline_non_ceiling": _agg(non_ceil_rows),
+    }
+
+
 def summarize_train_ledger(
     verified: Sequence[Skill],
     pending: Sequence[Skill],
@@ -642,6 +699,8 @@ def summarize_train_ledger(
             "same_scenario": _bucket_stats(True),
             "cross_scenario": _bucket_stats(False),
         },
+        "pair_ceiling_split": summarize_pair_ceiling_split(events, theta_win=theta_win),
+        "pool_evolution": compute_pool_evolution(events),
         "verified_injected_tasks": verified_inj_tasks,
         "verified_injected_steps": verified_inj_steps,
         "total_steps": total_steps,
@@ -816,6 +875,7 @@ def run_stage1_train(
                 "tag": attr.tag, "W_s": attr.w_s, "L_s": attr.l_s,
                 "W_out": attr.w_out, "L_out": attr.l_out,
                 "full_success_flip": full_flip,
+                "pair_tok": tau_1.total_tokens, "pair_r_tok": tau_1.reasoning_tokens,
             }
             if attr.valid:
                 ledger.train_pairs.append(attr)
@@ -929,6 +989,7 @@ def run_stage1_train(
                 prev_fail = tau_h
             ev["synthesis"] = synth_log
 
+        ev["pool_counts"] = {"pending": len(pending), "verified": len(verified), "suppressed": len(suppressed)}
         ledger.events.append(ev)
         completed_ids.add(task.task_id)
         if checkpoint_dir is not None and events_path is not None and state_path is not None and summary_path is not None:
