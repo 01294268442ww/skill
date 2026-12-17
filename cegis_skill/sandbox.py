@@ -7,7 +7,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Sequence
 
-from cegis_skill.sanitize import contains_sensitive_info, sanitize_params, sanitize_target
+from cegis_skill.sanitize import contains_sensitive_info, sanitize_params, sanitize_target, sanitize_text
 from cegis_skill.types import ActionAttempt, StepRecord
 
 MAX_GUIDANCE_TOKENS = 50
@@ -98,6 +98,13 @@ _TOKEN_RE = re.compile(r"[\u4e00-\u9fff]|[A-Za-z0-9_]+|[^\s\w]")
 
 class SandboxError(ValueError):
     """AST 违规、超长或运行期异常。"""
+
+
+class ExprRuntimeError(SandboxError):
+    """受限表达式求值期的预期数据异常 (如缺键、越界、类型错误、除零)。"""
+
+
+_EXPECTED_EVAL_ERRORS = (KeyError, IndexError, TypeError, ValueError, ZeroDivisionError)
 
 
 @dataclass(frozen=True)
@@ -599,9 +606,23 @@ def parse_safe_trigger_v3(trigger_src: str) -> ast.Expression:
     )
 
 
-def eval_match_v3(match_src: str, attempt: ActionAttempt) -> bool:
+def eval_match_v3_safe(match_src: str, attempt: ActionAttempt) -> tuple[bool | None, str]:
+    """受限求值 v3 match_py: 静态违规抛 SandboxError, 预期数据异常返回 (None, 脱敏原因)。"""
     tree = parse_safe_match_v3(match_src)
-    return bool(_eval_node(tree, {"action": _ActionAttemptView.from_attempt(attempt)}))
+    view = _ActionAttemptView.from_attempt(attempt)
+    try:
+        return bool(_eval_node(tree, {"action": view})), ""
+    except _EXPECTED_EVAL_ERRORS as exc:
+        if isinstance(exc, SandboxError):
+            raise
+        return None, f"match_eval_error:{type(exc).__name__}:{sanitize_text(exc, 120)}"
+
+
+def eval_match_v3(match_src: str, attempt: ActionAttempt) -> bool:
+    res, err = eval_match_v3_safe(match_src, attempt)
+    if res is None:
+        raise ExprRuntimeError(err)
+    return res
 
 
 def eval_trigger_v3(trigger_src: str, task_instruction: str, history: Sequence[StepRecord]) -> bool:

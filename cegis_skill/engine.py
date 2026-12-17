@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 import re
 from dataclasses import dataclass, field
@@ -22,6 +23,7 @@ from cegis_skill.attribution import (
 from cegis_skill.embedder import cos
 from cegis_skill.llm import GatewayBreakerError, LLMClientProtocol
 from cegis_skill.sandbox import (
+    SandboxError,
     eval_trigger,
     eval_trigger_v3,
     first_trigger_step,
@@ -31,6 +33,8 @@ from cegis_skill.sandbox import (
 )
 from cegis_skill.sanitize import sanitize_text
 from cegis_skill.types import Skill, StepRecord, TaskInfo, Trajectory
+
+_TRIGGER_EVAL_ERRORS = (SandboxError, KeyError, IndexError, TypeError, ValueError, ZeroDivisionError)
 
 PROPOSER_SYSTEM_PROMPT = """You synthesize a minimal, falsifiable behavioral patch (skill) from a failed agent trajectory.
 The agent interacts with an environment where every logged step has read-only fields:
@@ -179,7 +183,7 @@ def _select_verified_for_step(
             continue
         try:
             hit = trig_fn(s.trigger_src, task_instruction, history)
-        except Exception:
+        except _TRIGGER_EVAL_ERRORS if use_v3 else Exception:
             hit = False
         if hit:
             active.append((sim, s))
@@ -286,7 +290,7 @@ def run_episode(
                 try:
                     if trig_fn(cand.trigger_src, task.instruction, steps):
                         hits.append(cand)
-                except Exception:
+                except _TRIGGER_EVAL_ERRORS if use_v3 else Exception:
                     pass
             if hits:
                 hit_ids = [s.id for s in hits]
@@ -365,12 +369,40 @@ def replay_and_branch(
     _check_algo_version(algo_version)
     use_tau_gate = (algo_version == ALGO_V1)
     use_v3 = (algo_version == ALGO_V3)
+
+    if use_v3:
+        if t_trig < 1 or t_trig > max_steps or len(tau_empty.steps) < t_trig - 1 or len(tau_empty.obs_hashes) < t_trig - 1:
+            return Trajectory(
+                task_id=task.task_id, steps=[], reward=0.0, success=False,
+                infra_error=False, error_detail="invalid_prefix_length", obs_hashes=[],
+                reward_upper_bound=tau_empty.reward_upper_bound,
+                comparable=False, incomparable_reason="invalid_prefix_length",
+            ), False
+
     prefix_codes = [s.args for s in tau_empty.steps[: t_trig - 1]]
-    prefix_hashes = tau_empty.obs_hashes[: t_trig - 1]
+    prefix_hashes = list(tau_empty.obs_hashes[: t_trig - 1])
     prefix_ok, steps, obs_hashes, done = env.replay_prefix(
         task.task_id, prefix_codes, prefix_hashes, max_interactions=max_steps,
     )
-    if not prefix_ok:
+    if use_v3:
+        if not prefix_ok:
+            reason = "prefix_hash_mismatch"
+        elif len(steps) != t_trig - 1 or len(obs_hashes) != t_trig - 1:
+            reason = "prefix_length_mismatch"
+        elif list(obs_hashes) != prefix_hashes:
+            reason = "prefix_hash_mismatch"
+        elif done:
+            reason = "prefix_ended_early"
+        else:
+            reason = ""
+        if reason:
+            return Trajectory(
+                task_id=task.task_id, steps=steps, reward=0.0, success=False,
+                infra_error=False, error_detail=reason, obs_hashes=obs_hashes,
+                reward_upper_bound=tau_empty.reward_upper_bound,
+                comparable=False, incomparable_reason=reason,
+            ), False
+    elif not prefix_ok:
         return Trajectory(
             task_id=task.task_id, steps=steps, reward=0.0, success=False,
             infra_error=False, error_detail="prefix_hash_mismatch", obs_hashes=obs_hashes,
@@ -381,6 +413,7 @@ def replay_and_branch(
     injected_ids: list[str | None] = list(tau_empty.injected_skill_ids[: t_trig - 1])
     used_ids: set[str] = {sid for sid in injected_ids if sid is not None}
     p_tok = c_tok = r_tok = 0
+    target_injected = False
 
     if not done:
         for t in range(t_trig, max_steps + 1):
@@ -417,8 +450,20 @@ def replay_and_branch(
             rec, h, done = env.step(code)
             steps.append(rec)
             obs_hashes.append(h)
+            if t == t_trig and s_star is not None and s_star.id == target_skill.id:
+                target_injected = True
             if done:
                 break
+
+    if use_v3 and not target_injected:
+        return Trajectory(
+            task_id=task.task_id, steps=steps, reward=0.0, success=False,
+            prompt_tokens=p_tok, completion_tokens=c_tok, reasoning_tokens=r_tok,
+            infra_error=False, error_detail="target_skill_not_injected",
+            obs_hashes=obs_hashes, injected_skill_ids=injected_ids,
+            reward_upper_bound=tau_empty.reward_upper_bound,
+            comparable=False, incomparable_reason="target_skill_not_injected",
+        ), False
 
     reward, success, eval_meta = env.evaluate()
     ub = eval_meta.get("reward_upper_bound") if isinstance(eval_meta, dict) else None
@@ -446,11 +491,71 @@ class ProposalOutcome:
     note: str
 
 
-def _atomic_write_json(path: Path, obj: Any) -> None:
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=2), encoding="utf-8")
+    with tmp.open("wb") as fh:
+        fh.write(data)
+        fh.flush()
+        os.fsync(fh.fileno())
     os.replace(tmp, path)
+
+
+def _atomic_write_json(path: Path, obj: Any) -> None:
+    _atomic_write_bytes(path, json.dumps(obj, ensure_ascii=False, indent=2).encode("utf-8"))
+
+
+def _recover_jsonl_to_watermark(
+    path: Path,
+    committed_bytes: int,
+    committed_lines: int,
+    backup_dir: Path,
+) -> tuple[int, int]:
+    """将 JSONL 恢复至 state.json 已提交水位线; 若存在未提交尾部则先备份再原子截断。"""
+    if not path.exists():
+        if committed_bytes != 0 or committed_lines != 0:
+            raise ValueError(f"missing committed log file: {path} (expected {committed_bytes} bytes)")
+        return 0, 0
+    raw = path.read_bytes()
+    if len(raw) < committed_bytes:
+        raise ValueError(f"log truncated below committed watermark: {path} ({len(raw)} < {committed_bytes})")
+    prefix = raw[:committed_bytes]
+    if committed_bytes > 0 and not prefix.endswith(b"\n"):
+        raise ValueError(f"committed prefix lacks trailing newline: {path}")
+    prefix_lines = sum(1 for ln in prefix.splitlines() if ln.strip())
+    if prefix_lines != committed_lines:
+        raise ValueError(f"committed line count mismatch: {path} ({prefix_lines} != {committed_lines})")
+    if len(raw) > committed_bytes:
+        ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        bak_path = backup_dir / f"{path.name}.uncommitted.{ts}.bak"
+        _atomic_write_bytes(bak_path, raw[committed_bytes:])
+        _atomic_write_bytes(path, prefix)
+    return committed_bytes, committed_lines
+
+
+def _verify_committed_logs_v3(
+    events_path: Path,
+    pair_audit_path: Path,
+    expected_task_ids: Sequence[str],
+) -> None:
+    ev_ids: list[str] = []
+    if events_path.exists():
+        for line in events_path.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                ev_ids.append(str(json.loads(line)["task_id"]))
+    if ev_ids != list(expected_task_ids):
+        raise ValueError(f"events.jsonl task IDs mismatch state: events={ev_ids} state={list(expected_task_ids)}")
+    seen_pids: set[str] = set()
+    if pair_audit_path.exists():
+        for line in pair_audit_path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            pid = str(row.get("pair_id", "")).strip()
+            if not pid or pid in seen_pids:
+                raise ValueError(f"duplicate or missing pair_id in committed pair_audit.jsonl: {pid!r}")
+            seen_pids.add(pid)
 
 
 def propose_skill(
@@ -731,7 +836,7 @@ def _shadow_v1_fifo_eval(
                 if trig_fn(v1_watch.trigger_src, task.instruction, tau_0.steps[: t - 1]):
                     v1_step = t
                     break
-            except Exception:
+            except _TRIGGER_EVAL_ERRORS if use_v3 else Exception:
                 pass
     missed = locked_skill is not None and t_trig is not None and v1_step is None
     if not missed:
@@ -793,6 +898,9 @@ class RunLedger:
     t_train: int = 0
     t_train_reasoning: int = 0
     t_deploy: int = 0
+    infra_retry_tokens: int = 0
+    infra_retry_reasoning_tokens: int = 0
+    infra_retry_events: list[dict[str, Any]] = field(default_factory=list)
     algo_version: str = ALGO_V2
     train_pairs: list[AttributionResult | AttributionResultV3] = field(default_factory=list)
     events: list[dict[str, Any]] = field(default_factory=list)
@@ -864,7 +972,7 @@ def summarize_pair_ceiling_split(
     ceil_rows, non_ceil_rows, unk_rows = [], [], []
     for e in events:
         pair = e.get("pair")
-        if not pair or not pair.get("valid"):
+        if not pair or not pair.get("counted_valid_pair", pair.get("valid")):
             continue
         ub = e.get("reward_upper_bound")
         if ub is None:
@@ -971,17 +1079,28 @@ def summarize_train_ledger(
         1 for r in valid_pairs
         if r.w_s == 0 and r.l_s == 0 and r.w_out == 0 and (not hasattr(r, "evidence_complete") or r.evidence_complete)
     )
-    cross_full_flips = sum(1 for e in events if e.get("pair") and e["pair"].get("valid") and e["pair"].get("full_success_flip"))
+    def _is_counted_pair(p: dict[str, Any] | None) -> bool:
+        return bool(p and (p.get("counted_valid_pair", p.get("valid")) if use_v3 else p.get("valid")))
+
+    cross_full_flips = sum(1 for e in events if _is_counted_pair(e.get("pair")) and e["pair"].get("full_success_flip"))
     cross_certified_flips = sum(
-        1 for e in events if e.get("pair") and e["pair"].get("valid") and e["pair"].get("W_s") == 1 and e["pair"].get("full_success_flip")
+        1 for e in events if _is_counted_pair(e.get("pair")) and e["pair"].get("W_s") == 1 and e["pair"].get("full_success_flip")
     )
     cross_tie_count = sum(
-        1 for e in events if e.get("pair") and e["pair"].get("valid") and e["pair"].get("tag") == "tie"
+        1 for e in events if _is_counted_pair(e.get("pair")) and e["pair"].get("tag") == "tie"
     )
     cross_tie_cost_tokens = sum(
         int(e["pair"].get("pair_tok", 0))
         for e in events
-        if e.get("pair") and e["pair"].get("valid") and e["pair"].get("tag") == "tie"
+        if _is_counted_pair(e.get("pair")) and e["pair"].get("tag") == "tie"
+    )
+    cross_unknown_pairs = sum(
+        1 for e in events
+        if e.get("pair") and e["pair"].get("valid") and not _is_counted_pair(e["pair"])
+    )
+    cross_invalid_pairs = sum(
+        1 for e in events
+        if e.get("pair") and not e["pair"].get("valid")
     )
     candidate_count = len(verified) + len(pending) + len(suppressed)
     fcr_val = compute_fcr(valid_pairs)
@@ -989,10 +1108,10 @@ def summarize_train_ledger(
     def _bucket_stats(same_val: bool | None) -> dict[str, int]:
         pairs_e = [
             e["pair"] for e in events
-            if e.get("pair") and e["pair"].get("valid") and e["pair"].get("same_scenario") is same_val
+            if _is_counted_pair(e.get("pair")) and e["pair"].get("same_scenario") is same_val
         ] if same_val is None else [
             e["pair"] for e in events
-            if e.get("pair") and e["pair"].get("valid") and e["pair"].get("same_scenario") is not None and bool(e["pair"].get("same_scenario")) == same_val
+            if _is_counted_pair(e.get("pair")) and e["pair"].get("same_scenario") is not None and bool(e["pair"].get("same_scenario")) == same_val
         ]
         wins_b = sum(1 for p in pairs_e if p.get("W_s") == 1)
         loss_b = sum(1 for p in pairs_e if p.get("L_s") == 1)
@@ -1113,6 +1232,11 @@ def summarize_train_ledger(
             "uncertified_improvements": cross_false_credits,
             "confirmed_harms": cross_harms,
             "unknown_evidence_pairs": cross_unknown_evidence,
+            "cross_task_unknown_pairs": cross_unknown_pairs,
+            "cross_task_invalid_pairs": cross_invalid_pairs,
+            "infra_retry_tokens": ledger.infra_retry_tokens,
+            "infra_retry_reasoning_tokens": ledger.infra_retry_reasoning_tokens,
+            "infra_retry_events": list(ledger.infra_retry_events),
             "credit_rejection_rate_fcr": fcr_val,
             "credit_rejection_rate_label": "按规则拒绝记功的比例 (Scheme A)",
             "abstain_count": abstain_count,
@@ -1148,6 +1272,7 @@ def run_stage1_train(
     algo_version: str = ALGO_V2,
     checkpoint_dir: Path | None = None,
     resume_meta: dict[str, Any] | None = None,
+    _crash_hook: Callable[[str], None] | None = None,
 ) -> tuple[list[Skill], list[Skill], list[Skill], RunLedger]:
     """Phase A: 单一连续训练流 (支持 v3 方案A、v2 trigger-first 与 v1 tau-gated), 逐题落盘断点续跑。"""
     _check_algo_version(algo_version)
@@ -1172,6 +1297,37 @@ def run_stage1_train(
     pair_seq = 0
     completed_ids: set[str] = set()
     completed_order: list[str] = []
+    committed_events_bytes = 0
+    committed_events_lines = 0
+    committed_pair_audit_bytes = 0
+    committed_pair_audit_lines = 0
+
+    def _build_state_obj() -> dict[str, Any]:
+        obj: dict[str, Any] = {
+            "config": expected_cfg,
+            "next_id": next_id,
+            "completed_task_ids": sorted(completed_ids),
+            "verified": [s.to_dict() for s in verified],
+            "pending": [s.to_dict() for s in pending],
+            "suppressed": [s.to_dict() for s in suppressed],
+            "t_train": ledger.t_train,
+            "t_train_reasoning": ledger.t_train_reasoning,
+            "train_pairs": [r.to_dict() for r in ledger.train_pairs],
+            "skill_lifecycles": ledger.skill_lifecycles,
+        }
+        if use_v3 or expected_meta is not None:
+            obj["pair_seq"] = pair_seq
+            obj["completed_task_ids_ordered"] = completed_order
+            obj["resume_meta"] = expected_meta
+        if use_v3:
+            obj["infra_retry_tokens"] = ledger.infra_retry_tokens
+            obj["infra_retry_reasoning_tokens"] = ledger.infra_retry_reasoning_tokens
+            obj["infra_retry_events"] = list(ledger.infra_retry_events)
+            obj["committed_events_bytes"] = committed_events_bytes
+            obj["committed_events_lines"] = committed_events_lines
+            obj["committed_pair_audit_bytes"] = committed_pair_audit_bytes
+            obj["committed_pair_audit_lines"] = committed_pair_audit_lines
+        return obj
 
     if checkpoint_dir is not None:
         checkpoint_dir = Path(checkpoint_dir)
@@ -1180,6 +1336,7 @@ def run_stage1_train(
         events_path = checkpoint_dir / "events.jsonl"
         summary_path = checkpoint_dir / "summary.json"
         pair_audit_path: Path | None = (checkpoint_dir / "pair_audit.jsonl") if use_v3 else None
+        backup_dir = checkpoint_dir / "recovery_backups"
         if state_path.exists():
             state = json.loads(state_path.read_text(encoding="utf-8"))
             saved_cfg = state.get("config") or {}
@@ -1210,14 +1367,55 @@ def run_stage1_train(
             pair_seq = int(state.get("pair_seq", 0))
             ledger.t_train = int(state.get("t_train", 0))
             ledger.t_train_reasoning = int(state.get("t_train_reasoning", 0))
+            ledger.infra_retry_tokens = int(state.get("infra_retry_tokens", 0))
+            ledger.infra_retry_reasoning_tokens = int(state.get("infra_retry_reasoning_tokens", 0))
+            ledger.infra_retry_events = list(state.get("infra_retry_events", []))
             pair_cls = AttributionResultV3 if use_v3 else AttributionResult
             ledger.train_pairs = [pair_cls.from_dict(d) for d in state.get("train_pairs", [])]
             ledger.skill_lifecycles = dict(state.get("skill_lifecycles", {}))
+
+            if use_v3 and pair_audit_path is not None:
+                if "committed_events_bytes" in state and "committed_pair_audit_bytes" in state:
+                    committed_events_bytes, committed_events_lines = _recover_jsonl_to_watermark(
+                        events_path,
+                        int(state["committed_events_bytes"]),
+                        int(state["committed_events_lines"]),
+                        backup_dir,
+                    )
+                    committed_pair_audit_bytes, committed_pair_audit_lines = _recover_jsonl_to_watermark(
+                        pair_audit_path,
+                        int(state["committed_pair_audit_bytes"]),
+                        int(state["committed_pair_audit_lines"]),
+                        backup_dir,
+                    )
+                else:
+                    committed_events_bytes = events_path.stat().st_size if events_path.exists() else 0
+                    committed_events_lines = (
+                        sum(1 for ln in events_path.read_text(encoding="utf-8").splitlines() if ln.strip())
+                        if events_path.exists()
+                        else 0
+                    )
+                    committed_pair_audit_bytes = pair_audit_path.stat().st_size if pair_audit_path.exists() else 0
+                    committed_pair_audit_lines = (
+                        sum(1 for ln in pair_audit_path.read_text(encoding="utf-8").splitlines() if ln.strip())
+                        if pair_audit_path.exists()
+                        else 0
+                    )
+                _verify_committed_logs_v3(events_path, pair_audit_path, completed_order)
+
             if events_path.exists():
                 for line in events_path.read_text(encoding="utf-8").splitlines():
                     line = line.strip()
                     if line:
                         ledger.events.append(json.loads(line))
+        elif use_v3 and pair_audit_path is not None:
+            # 清理首题写入 state.json 前崩溃遗留的孤立尾部 (先备份后截断至 0)
+            committed_events_bytes, committed_events_lines = _recover_jsonl_to_watermark(
+                events_path, 0, 0, backup_dir,
+            )
+            committed_pair_audit_bytes, committed_pair_audit_lines = _recover_jsonl_to_watermark(
+                pair_audit_path, 0, 0, backup_dir,
+            )
     else:
         state_path = events_path = summary_path = pair_audit_path = None
 
@@ -1227,14 +1425,12 @@ def run_stage1_train(
         e_q = embed_fn([task.instruction])[0].tolist()
         pending_at_start = list(pending)
         bp_candidates_start = [s for s in pending_at_start if _cos_list(e_q, s.embedding) >= tau]
-        for s in pending_at_start:
-            lc = ledger.skill_lifecycles.setdefault(
-                s.id,
-                _new_lifecycle(s, task_idx, src_scenario="unknown" if use_v3 else None),
-            )
-            lc["observable_future_tasks"] = int(lc["observable_future_tasks"]) + 1
-            if s in bp_candidates_start:
-                lc["observable_future_tau_neighbors"] = int(lc["observable_future_tau_neighbors"]) + 1
+        if not use_v3:
+            for s in pending_at_start:
+                lc = ledger.skill_lifecycles.setdefault(s.id, _new_lifecycle(s, task_idx))
+                lc["observable_future_tasks"] = int(lc["observable_future_tasks"]) + 1
+                if s in bp_candidates_start:
+                    lc["observable_future_tau_neighbors"] = int(lc["observable_future_tau_neighbors"]) + 1
 
         skill_scenarios = (
             {sid: str(lc.get("source_scenario", "unknown")) for sid, lc in ledger.skill_lifecycles.items()}
@@ -1248,6 +1444,33 @@ def run_stage1_train(
             pending_skills=pending_at_start, s_watch=s_watch_v1, algo_version=algo_version,
             skill_scenarios=skill_scenarios,
         )
+        if use_v3 and tau_0.infra_error:
+            ledger.t_train += tau_0.total_tokens
+            ledger.t_train_reasoning += tau_0.reasoning_tokens
+            ledger.infra_retry_tokens += tau_0.total_tokens
+            ledger.infra_retry_reasoning_tokens += tau_0.reasoning_tokens
+            ledger.infra_retry_events.append({
+                "task_id": task.task_id,
+                "task_index": task_idx,
+                "tokens": tau_0.total_tokens,
+                "reasoning_tokens": tau_0.reasoning_tokens,
+                "error_detail": sanitize_text(tau_0.error_detail, 200),
+            })
+            if checkpoint_dir is not None and state_path is not None and summary_path is not None:
+                _atomic_write_json(state_path, _build_state_obj())
+                _atomic_write_json(
+                    summary_path,
+                    summarize_train_ledger(verified, pending, suppressed, ledger, theta_win=theta_win),
+                )
+            raise RuntimeError(f"main_episode_infra_error:{task.task_id}:{sanitize_text(tau_0.error_detail, 200)}")
+
+        if use_v3:
+            for s in pending_at_start:
+                lc = ledger.skill_lifecycles.setdefault(s.id, _new_lifecycle(s, task_idx, src_scenario="unknown"))
+                lc["observable_future_tasks"] = int(lc["observable_future_tasks"]) + 1
+                if s in bp_candidates_start:
+                    lc["observable_future_tau_neighbors"] = int(lc["observable_future_tau_neighbors"]) + 1
+
         ledger.t_train += tau_0.total_tokens
         ledger.t_train_reasoning += tau_0.reasoning_tokens
         inj_ver_steps = sum(1 for sid in tau_0.injected_skill_ids if sid is not None)
@@ -1342,25 +1565,88 @@ def run_stage1_train(
                 })
             ev["pair"] = pair_ev
             decision_str = "invalid"
-            if attr.valid:
+            if use_v3 and isinstance(attr, AttributionResultV3):
+                counts_valid = bool(attr.valid and (attr.l_s == 1 or attr.evidence_complete))
+                pair_ev["counted_valid_pair"] = counts_valid
+                if attr.valid and not counts_valid:
+                    decision_str = "unknown_not_counted"
+                    pair_ev["decision"] = decision_str
+                    lc_u = ledger.skill_lifecycles.setdefault(
+                        s_watch.id,
+                        _new_lifecycle(s_watch, task_idx, src_scenario="unknown"),
+                    )
+                    lc_u["unknown_evidence_pairs"] = int(lc_u.get("unknown_evidence_pairs", 0)) + 1
+                elif counts_valid:
+                    ledger.train_pairs.append(attr)
+                    w = attr.w_out if outcome_only else attr.w_s
+                    l_val = attr.l_out if outcome_only else attr.l_s
+                    s_watch.wins += w
+                    s_watch.losses += l_val
+                    s_watch.pairs += 1
+                    lc_p = ledger.skill_lifecycles.setdefault(
+                        s_watch.id,
+                        _new_lifecycle(s_watch, task_idx, src_scenario="unknown"),
+                    )
+                    lc_p["valid_pairs"] = int(lc_p["valid_pairs"]) + 1
+                    pref = "unknown_scenario_" if same_sc is None else ("same_scenario_" if same_sc else "cross_scenario_")
+                    lc_p[pref + "pairs"] = int(lc_p[pref + "pairs"]) + 1
+                    if attr.l_s == 1:
+                        lc_p["losses"] = int(lc_p["losses"]) + 1
+                        lc_p[pref + "losses"] = int(lc_p[pref + "losses"]) + 1
+                        if not attr.evidence_complete:
+                            lc_p["unknown_evidence_pairs"] = int(lc_p.get("unknown_evidence_pairs", 0)) + 1
+                    elif attr.w_s == 1:
+                        lc_p["wins"] = int(lc_p["wins"]) + 1
+                        lc_p[pref + "wins"] = int(lc_p[pref + "wins"]) + 1
+                        if full_flip:
+                            lc_p["full_success_flips"] = int(lc_p["full_success_flips"]) + 1
+                    elif attr.w_out == 1 and attr.w_s == 0:
+                        lc_p["false_credits"] = int(lc_p["false_credits"]) + 1
+                        lc_p[pref + "false_credits"] = int(lc_p[pref + "false_credits"]) + 1
+                    else:
+                        lc_p["ties"] = int(lc_p["ties"]) + 1
+                        lc_p[pref + "ties"] = int(lc_p[pref + "ties"]) + 1
+
+                    status = admit_decision(s_watch.wins, s_watch.losses, s_watch.pairs, n_pair=n_pair, k_win=k_win)
+                    decision_str = status
+                    if status != "pending":
+                        pending.remove(s_watch)
+                        s_watch.status = status
+                        (verified if status == "verified" else suppressed).append(s_watch)
+                        lc_p["status"] = status
+                        lc_p["resolved_at_task_index"] = task_idx
+                        ev["pair"]["decision"] = status
+                        if status == "verified" and tau_1.success:
+                            just_verified_and_solved = True
+                pair_seq += 1
+                src_sc_audit = str(ledger.skill_lifecycles.get(s_watch.id, {}).get("source_scenario", "unknown"))
+                task_audit_rows.append(_build_pair_audit_record(
+                    pair_id=f"x_{pair_seq:05d}_{task.task_id}_{s_watch.id}",
+                    pair_type="cross_task",
+                    task=task,
+                    skill=s_watch,
+                    source_scenario_id=src_sc_audit,
+                    attempt_index=s_watch.pairs,
+                    tau_empty=tau_0,
+                    tau_plus=tau_1,
+                    prefix_ok=prefix_ok,
+                    attr=attr,
+                    decision=decision_str,
+                ))
+            elif attr.valid:
                 ledger.train_pairs.append(attr)
                 w = attr.w_out if outcome_only else attr.w_s
                 l_val = attr.l_out if outcome_only else attr.l_s
                 s_watch.wins += w
                 s_watch.losses += l_val
                 s_watch.pairs += 1
-                lc_p = ledger.skill_lifecycles.setdefault(
-                    s_watch.id,
-                    _new_lifecycle(s_watch, task_idx, src_scenario="unknown" if use_v3 else None),
-                )
+                lc_p = ledger.skill_lifecycles.setdefault(s_watch.id, _new_lifecycle(s_watch, task_idx))
                 lc_p["valid_pairs"] = int(lc_p["valid_pairs"]) + 1
-                pref = "unknown_scenario_" if same_sc is None else ("same_scenario_" if same_sc else "cross_scenario_")
+                pref = "same_scenario_" if same_sc else "cross_scenario_"
                 lc_p[pref + "pairs"] = int(lc_p[pref + "pairs"]) + 1
                 if attr.l_s == 1:
                     lc_p["losses"] = int(lc_p["losses"]) + 1
                     lc_p[pref + "losses"] = int(lc_p[pref + "losses"]) + 1
-                elif use_v3 and isinstance(attr, AttributionResultV3) and not attr.evidence_complete:
-                    lc_p["unknown_evidence_pairs"] = int(lc_p.get("unknown_evidence_pairs", 0)) + 1
                 elif attr.w_s == 1:
                     lc_p["wins"] = int(lc_p["wins"]) + 1
                     lc_p[pref + "wins"] = int(lc_p[pref + "wins"]) + 1
@@ -1382,25 +1668,8 @@ def run_stage1_train(
                     lc_p["status"] = status
                     lc_p["resolved_at_task_index"] = task_idx
                     ev["pair"]["decision"] = status
-                    solved_now = tau_1.success if use_v3 else (tau_1.reward >= theta_win)
-                    if status == "verified" and solved_now:
+                    if status == "verified" and tau_1.reward >= theta_win:
                         just_verified_and_solved = True
-            if use_v3 and isinstance(attr, AttributionResultV3):
-                pair_seq += 1
-                src_sc_audit = str(ledger.skill_lifecycles.get(s_watch.id, {}).get("source_scenario", "unknown"))
-                task_audit_rows.append(_build_pair_audit_record(
-                    pair_id=f"x_{pair_seq:05d}_{task.task_id}_{s_watch.id}",
-                    pair_type="cross_task",
-                    task=task,
-                    skill=s_watch,
-                    source_scenario_id=src_sc_audit,
-                    attempt_index=s_watch.pairs,
-                    tau_empty=tau_0,
-                    tau_plus=tau_1,
-                    prefix_ok=prefix_ok,
-                    attr=attr,
-                    decision=decision_str,
-                ))
 
         # §3.3 Eq. (4): 本局失败且邻域 (tau=0.80) 无 pending -> 反例驱动合成 (R_max=3, 明确记录未启动原因)
         bp_remaining = [s for s in pending if _cos_list(e_q, s.embedding) >= tau]
@@ -1483,13 +1752,18 @@ def run_stage1_train(
                 if use_v3:
                     attr_h_v3 = attribute_pair_v3(tau_0, tau_h, h, t_h, prefix_ok=prefix_ok)
                     win_h = attr_h_v3.w_out if outcome_only else attr_h_v3.w_s
-                    admitted_src = bool(attr_h_v3.valid and win_h == 1)
+                    admitted_src = bool(attr_h_v3.valid and attr_h_v3.evidence_complete and win_h == 1)
+                    src_decision = (
+                        "admitted_pending" if admitted_src
+                        else ("invalid" if not attr_h_v3.valid else ("unknown_not_counted" if not attr_h_v3.evidence_complete and attr_h_v3.l_s == 0 else "rejected"))
+                    )
                     synth_log.append({
                         "attempt": attempt, "skill_id": sid, "t_trig": t_h, "prefix_ok": prefix_ok,
                         "r0": tau_0.reward, "r_h": tau_h.reward, "s0": tau_0.success, "s_h": tau_h.success,
                         "tag": attr_h_v3.tag, "W_h": attr_h_v3.w_s, "W_out": attr_h_v3.w_out,
                         "evidence_complete": attr_h_v3.evidence_complete,
                         "unknown_reason": attr_h_v3.unknown_reason,
+                        "invalid_branch_not_used_as_feedback": not attr_h_v3.valid,
                         "full_success_flip": bool(attr_h_v3.valid and attr_h_v3.success_flip),
                         "partial_reward_gain": bool(attr_h_v3.valid and attr_h_v3.reward_improved and not attr_h_v3.success_flip),
                         "tok": prop.total_tokens + tau_h.total_tokens,
@@ -1507,7 +1781,7 @@ def run_stage1_train(
                         tau_plus=tau_h,
                         prefix_ok=prefix_ok,
                         attr=attr_h_v3,
-                        decision="admitted_pending" if admitted_src else ("invalid" if not attr_h_v3.valid else "rejected"),
+                        decision=src_decision,
                         propose_tokens=prop.total_tokens,
                         propose_reasoning_tokens=prop.reasoning_tokens,
                     ))
@@ -1515,7 +1789,9 @@ def run_stage1_train(
                         pending.append(h)
                         ledger.skill_lifecycles[h.id] = _new_lifecycle(h, task_idx, src_scenario=task_sc)
                         break
-                    prev_fail = _build_retry_feedback_v3(h, attr_h_v3, tau_0, tau_h, t_h, attr_h_v3.tag)
+                    # 无效或无法判定的原题分叉不得充当纠正假设失败的证伪反馈
+                    if attr_h_v3.valid and (attr_h_v3.evidence_complete or attr_h_v3.l_s == 1):
+                        prev_fail = _build_retry_feedback_v3(h, attr_h_v3, tau_0, tau_h, t_h, attr_h_v3.tag)
                 else:
                     attr_h = attribute_pair(tau_0, tau_h, h, t_h, prefix_ok=prefix_ok)
                     win_h = attr_h.w_out if outcome_only else attr_h.w_s
@@ -1545,26 +1821,23 @@ def run_stage1_train(
                     for row in task_audit_rows:
                         afh.write(json.dumps(row, ensure_ascii=False) + "\n")
                     afh.flush()
+                    if use_v3:
+                        os.fsync(afh.fileno())
+            if _crash_hook is not None:
+                _crash_hook("after_pair_audit")
             with events_path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(ev, ensure_ascii=False) + "\n")
                 fh.flush()
-            state_obj: dict[str, Any] = {
-                "config": expected_cfg,
-                "next_id": next_id,
-                "completed_task_ids": sorted(completed_ids),
-                "verified": [s.to_dict() for s in verified],
-                "pending": [s.to_dict() for s in pending],
-                "suppressed": [s.to_dict() for s in suppressed],
-                "t_train": ledger.t_train,
-                "t_train_reasoning": ledger.t_train_reasoning,
-                "train_pairs": [r.to_dict() for r in ledger.train_pairs],
-                "skill_lifecycles": ledger.skill_lifecycles,
-            }
-            if use_v3 or expected_meta is not None:
-                state_obj["pair_seq"] = pair_seq
-                state_obj["completed_task_ids_ordered"] = completed_order
-                state_obj["resume_meta"] = expected_meta
-            _atomic_write_json(state_path, state_obj)
+                if use_v3:
+                    os.fsync(fh.fileno())
+            if _crash_hook is not None:
+                _crash_hook("after_events")
+            if use_v3 and pair_audit_path is not None:
+                committed_events_bytes = events_path.stat().st_size if events_path.exists() else 0
+                committed_events_lines += 1
+                committed_pair_audit_bytes = pair_audit_path.stat().st_size if pair_audit_path.exists() else 0
+                committed_pair_audit_lines += len(task_audit_rows)
+            _atomic_write_json(state_path, _build_state_obj())
             _atomic_write_json(
                 summary_path,
                 summarize_train_ledger(verified, pending, suppressed, ledger, theta_win=theta_win),

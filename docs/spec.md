@@ -346,6 +346,12 @@ for each task q in Test_Set:
    - 训练引擎不计算方案 B。独立脚本仅使用标准库只读解析 `pair_audit.jsonl`（或旧版 `events.jsonl` + `state.json`），且拒绝将输出写入 `--run-dir` 内。
    - 唯一变化是取消延迟上限：`W_B = common AND (gap == 0 OR (gap > 0 AND div_ok))`。旧日志缺失必要字段时标记 `unknown`，不推测、不追认历史案例（如 `s_047`）。
 5. **最小审计日志与严格断点校验**：
-   - 每对原题/跨题分叉以白名单脱敏格式写入 `pair_audit.jsonl`（不含原始代码、观察、凭据或 PII）。
+   - 每对原题/跨题分叉以白名单脱敏格式写入 `pair_audit.jsonl`（不含原始代码、观察、凭据或 PII，也不含内部临时判等标识或裸代码哈希）。
    - 续跑严格校验 `config`、`resume_meta`（`llm_config` / `embed_config`）以及 `completed_task_ids_ordered` 有序任务前缀。
-   - 摘要单列 `abstain`、`retry`、`tie` 成本、每条候选成本、`reward_improvements`、`success_flips`、`uncertified_improvements`、`confirmed_harms` 与 `credit_rejection_rate_fcr`（按规则拒绝记功的比例）。
+   - 摘要单列 `abstain`、`retry`、`tie` 成本、每条候选成本、`reward_improvements`、`success_flips`、`certified_success_flips`、`uncertified_improvements`、`confirmed_harms`、`cross_task_unknown_pairs`、`cross_task_invalid_pairs`、`infra_retry_tokens` 与 `credit_rejection_rate_fcr`（按规则拒绝记功的比例）。
+6. **工程正确性加固（预检修复）**：
+   - **判等与公开脱敏分离**：`ActionAttempt` 与 `appworld_worker.py` 在有损脱敏前使用仅驻留内存的临时 HMAC 密钥计算 `_eq_token`（同题 `reset`/`replay_prefix` 共享、换题即轮换擦除），永不写入日志、断点、技能、模型输入或 `match_py` 视图；纯 Python 非调用动作先经 `tokenize` 去除无意义空白与注释，保留字面量与结构差异，且不再输出 `exec_sig` 裸哈希；`obs_hash` 对完整未截断输出计算。已含脱敏占位符且无内部摘要的记录明确标 `unknown`。
+   - **受限求值异常可控**：`eval_match_v3_safe` 捕获预期的缺键/越界/类型/值/除零异常并返回 `(None, 脱敏原因)`，不崩溃且不掩盖已独立确认的分叉受损 `L=1`。
+   - **严格动作字段校验**：`ActionAttempt.from_dict` 强制要求显式 `step`、`event_index`、`op`、`ok`、`rejected`（布尔类型），拒收 `ok=True` 且 `rejected=True` 的矛盾记录；归因严格校验步号与步内 `event_index` 顺序。
+   - **离线方案 B 严格核验**：`eval_scheme_b_offline.py` 严禁给 `F_s` 等缺失字段补默认值，校验 `pair_id` 唯一性、字段类型、时间点与 `gap` 一致性，重算 `W_A`/`W_B` 并校验 `W_A ⊆ W_B`、B 新增均为 `gap > 1` 且 `div_ok=True`、`audit_consistency_mismatches == 0`。
+   - **配对有效性、计数与崩溃恢复**：`replay_and_branch` 核验前缀长度、哈希数、逐步哈希一致、未提前结束及目标技能实际注入；无法判定且无独立伤害证据的配对保留审计与成本，但不计平局、不占 `n=4` 名额、不进入 FCR 分母；无效/无法判定的原题分叉不得充当证伪反馈。`v3` 按 `pair_audit.jsonl` -> `events.jsonl` -> 原子 `state.json`（含字节与行数水位线）顺序 `fsync` 提交，启动时自动备份并清理未提交尾部，校验 `events` 任务序列与 `pair_id` 唯一性；主轨 `infra_error` 不标记完成、不污染生命周期，记录 `infra_retry_tokens` 并保留原位续跑。

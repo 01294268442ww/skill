@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
+import io
 import json
 import math
 import os
@@ -13,6 +15,7 @@ from pathlib import Path
 import re
 import shutil
 import sys
+import tokenize
 from typing import Any
 from unittest.mock import patch
 from urllib.parse import urlsplit
@@ -129,7 +132,59 @@ def _sanitize_target(local_path: str, path_params: dict[str, Any]) -> str:
     return _scrub_string(target.strip())[:128]
 
 
-def _extract_raw_params(path_params: dict[str, Any], kwargs: dict[str, Any]) -> dict[str, Any]:
+def _canonical_raw(val: Any) -> Any:
+    if val is None or isinstance(val, (bool, int, str)):
+        return val
+    if isinstance(val, float):
+        return val if math.isfinite(val) else f"<NONFINITE:{val}>"
+    if isinstance(val, dict):
+        return {
+            str(k): _canonical_raw(v)
+            for k, v in sorted(val.items(), key=lambda kv: str(kv[0]))
+        }
+    if isinstance(val, (list, tuple)):
+        return [_canonical_raw(x) for x in val]
+    if isinstance(val, (set, frozenset)):
+        items = [_canonical_raw(x) for x in val]
+        return sorted(items, key=lambda x: json.dumps(x, sort_keys=True, ensure_ascii=False))
+    return str(val)
+
+
+def _compute_eq_token(task_key: bytes, op: str, raw_target: str, raw_params: Any) -> str:
+    payload = {
+        "op": str(op).strip(),
+        "target": str(raw_target or "").strip(),
+        "params": _canonical_raw(raw_params if isinstance(raw_params, dict) else {}),
+    }
+    raw_bytes = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode(
+        "utf-8", errors="replace"
+    )
+    return hmac.new(task_key, raw_bytes, hashlib.sha256).hexdigest()[:32]
+
+
+def _normalize_python_code(code: str) -> str:
+    src = str(code or "")
+    if not src.strip():
+        return ""
+    skip_types = {tokenize.NL, tokenize.COMMENT, tokenize.ENCODING, tokenize.ENDMARKER}
+    tokens: list[tuple[int, str]] = []
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(src).readline):
+            if tok.type in skip_types:
+                continue
+            if tok.type == tokenize.NEWLINE:
+                if tokens and tokens[-1][0] != tokenize.NEWLINE:
+                    tokens.append((tokenize.NEWLINE, "\n"))
+                continue
+            tokens.append((tok.type, tok.string))
+        while tokens and tokens[-1][0] == tokenize.NEWLINE:
+            tokens.pop()
+        return json.dumps(tokens, ensure_ascii=False, separators=(",", ":"))
+    except (tokenize.TokenError, IndentationError):
+        return "\n".join(line.strip() for line in src.splitlines() if line.strip())
+
+
+def _extract_raw_params(path_params: dict[str, Any], kwargs: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     merged: dict[str, Any] = {}
     if isinstance(path_params, dict):
         merged.update(path_params)
@@ -145,10 +200,15 @@ def _extract_raw_params(path_params: dict[str, Any], kwargs: dict[str, Any]) -> 
                     merged.update(parsed)
             except (ValueError, TypeError):
                 pass
+    raw_for_eq = dict(merged)
     headers = kwargs.get("headers")
-    if isinstance(headers, dict) and any(str(k).lower() == "authorization" for k in headers):
-        merged["access_token"] = "<REDACTED>"
-    return merged
+    if isinstance(headers, dict):
+        for k, v in headers.items():
+            if str(k).lower() == "authorization":
+                raw_for_eq["__auth_header__"] = str(v)
+                merged["access_token"] = "<REDACTED>"
+                break
+    return raw_for_eq, merged
 
 
 def _send(obj: dict[str, Any]) -> None:
@@ -173,7 +233,8 @@ def _isolated_world_class():
 
 
 class _Capture:
-    def __init__(self, world: Any):
+    def __init__(self, world: Any, task_key: bytes):
+        self.task_key = task_key
         self.client = getattr(getattr(world, "requester", None), "client", None)
         self.routes: dict[str, tuple[Any, ...]] = {}
         if self.client is not None:
@@ -208,24 +269,28 @@ class _Capture:
             if route is None:
                 return original(method, url, *args, **kwargs)
             api = route.name
+            op_name = f"{app}.{api}"
+            raw_for_eq, raw_for_pub = _extract_raw_params(path_params, kwargs)
+            eq_token = _compute_eq_token(self.task_key, op_name, local_path, raw_for_eq)
             target = _sanitize_target(local_path, path_params)
-            sanitized_params = _sanitize_params(_extract_raw_params(path_params, kwargs))
+            sanitized_params = _sanitize_params(raw_for_pub)
             event_idx = len(calls)
             try:
                 resp = original(method, url, *args, **kwargs)
             except Exception:
                 calls.append({
-                    "api": f"{app}.{api}", "method": verb, "status": 0,
+                    "api": op_name, "method": verb, "status": 0,
                     "event_index": event_idx, "target": target, "params": sanitized_params,
-                    "ok": False, "rejected": True,
+                    "ok": False, "rejected": True, "_eq_token": eq_token,
                 })
                 raise
             status_code = int(resp.status_code)
             calls.append({
-                "api": f"{app}.{api}", "method": verb, "status": status_code,
+                "api": op_name, "method": verb, "status": status_code,
                 "event_index": event_idx, "target": target, "params": sanitized_params,
                 "ok": 200 <= status_code < 300,
                 "rejected": status_code == 0 or status_code >= 400,
+                "_eq_token": eq_token,
             })
             return resp
 
@@ -234,10 +299,20 @@ class _Capture:
         return output, calls
 
 
-def _step_payload(step_num: int, code: str, output: str, calls: list[dict[str, Any]], done: bool) -> dict[str, Any]:
+def _step_payload(
+    step_num: int,
+    code: str,
+    output: str,
+    calls: list[dict[str, Any]],
+    done: bool,
+    *,
+    task_key: bytes,
+) -> dict[str, Any]:
     apis = list(dict.fromkeys(c["api"] for c in calls))
     op = apis[-1] if apis else "python"
     ok = bool(code.strip()) and not output.startswith("Execution failed") and all(200 <= c["status"] < 300 for c in calls)
+    # 完整原始输出哈希 (不得在截断 obs[:2000] 后计算)
+    full_obs_hash = _obs_hash(output)
     obs = output[:2000]
     if calls:
         # 严格保留逐次调用顺序、重复、失败及拒绝记录 (禁止去重)
@@ -248,22 +323,28 @@ def _step_payload(step_num: int, code: str, output: str, calls: list[dict[str, A
                 "op": str(c["api"]),
                 "target": str(c.get("target", "")),
                 "params": dict(c.get("params", {})),
-                "ok": bool(c.get("ok", 200 <= c["status"] < 300)),
-                "rejected": bool(c.get("rejected", c["status"] == 0 or c["status"] >= 400)),
+                "ok": bool(c["ok"]),
+                "rejected": bool(c["rejected"]),
+                "_eq_token": str(c["_eq_token"]),
             }
             for idx, c in enumerate(calls)
         ]
     elif code.strip():
-        exec_sig = hashlib.sha256(code.encode("utf-8", errors="replace")).hexdigest()[:12]
+        norm_code = _normalize_python_code(code)
+        eq_token = hmac.new(
+            task_key, ("python:" + norm_code).encode("utf-8", errors="replace"), hashlib.sha256
+        ).hexdigest()[:32]
+        # 公开 params 留空, 不再写入可反查的裸哈希 exec_sig
         actions = [
             {
                 "step": int(step_num),
                 "event_index": 0,
                 "op": "python",
                 "target": "",
-                "params": {"exec_sig": exec_sig},
-                "ok": ok,
-                "rejected": not ok,
+                "params": {},
+                "ok": bool(ok),
+                "rejected": not bool(ok),
+                "_eq_token": eq_token,
             }
         ]
     else:
@@ -276,7 +357,7 @@ def _step_payload(step_num: int, code: str, output: str, calls: list[dict[str, A
         "obs": obs,
         "apis": apis,
         "actions": actions,
-        "obs_hash": _obs_hash(obs),
+        "obs_hash": full_obs_hash,
         "done": bool(done),
     }
 
@@ -289,6 +370,8 @@ class Worker:
         self.exp_name: str | None = None
         self.step_num = 0
         self.world_cls = _isolated_world_class()
+        self._active_task_id: str | None = None
+        self._active_task_key: bytes = os.urandom(32)
 
     def _cleanup(self) -> None:
         if self.world is not None:
@@ -327,6 +410,10 @@ class Worker:
 
     def reset(self, task_id: str, max_interactions: int = 30) -> dict[str, Any]:
         self._cleanup()
+        # 同题 reset/replay_prefix 共享临时内存密钥, 换题即轮换擦除旧密钥
+        if task_id != self._active_task_id:
+            self._active_task_id = task_id
+            self._active_task_key = os.urandom(32)
         self.exp_name = "cegis_" + uuid4().hex[:12]
         self.world = self.world_cls(
             task_id=task_id,
@@ -336,7 +423,7 @@ class Worker:
             timeout_seconds=60,
             load_ground_truth=True,
         )
-        self.capture = _Capture(self.world)
+        self.capture = _Capture(self.world, self._active_task_key)
         self.step_num = 0
         return {"ok": True, "exp_name": self.exp_name, "done": bool(self.world.task_completed())}
 
@@ -345,19 +432,36 @@ class Worker:
         self.step_num += 1
         output, calls = self.capture.execute(self.world, code)
         done = bool(self.world.task_completed())
-        return _step_payload(self.step_num, code, output, calls, done)
+        return _step_payload(self.step_num, code, output, calls, done, task_key=self._active_task_key)
 
     def replay_prefix(self, task_id: str, codes: list[str], expected_hashes: list[str], max_interactions: int = 30) -> dict[str, Any]:
-        """重置并由程序确定性重放前 t_trig-1 步 (0 次 LLM 调用), 校验每步 obs_hash 完全一致。"""
+        """重置并由程序确定性重放前 t_trig-1 步 (0 次 LLM 调用), 严格核验长度、完整 obs_hash 及未提前结束。"""
         self.reset(task_id, max_interactions=max_interactions)
+        if len(codes) != len(expected_hashes):
+            return {
+                "prefix_ok": False,
+                "steps": [],
+                "done": bool(self.world.task_completed()),
+                "expected_len": len(codes),
+                "reason": "prefix_hash_count_mismatch",
+            }
         steps: list[dict[str, Any]] = []
         prefix_ok = True
         for i, code in enumerate(codes):
             rec = self.step(code)
             steps.append(rec)
-            if i < len(expected_hashes) and rec["obs_hash"] != expected_hashes[i]:
+            if rec["obs_hash"] != expected_hashes[i]:
                 prefix_ok = False
-        return {"prefix_ok": prefix_ok, "steps": steps, "done": bool(self.world.task_completed())}
+                break
+            if rec["done"]:
+                prefix_ok = False
+                break
+        return {
+            "prefix_ok": prefix_ok and len(steps) == len(codes),
+            "steps": steps,
+            "done": bool(self.world.task_completed()),
+            "expected_len": len(codes),
+        }
 
     def evaluate(self) -> dict[str, Any]:
         assert self.world is not None
@@ -399,6 +503,8 @@ def main() -> None:
                 elif cmd == "evaluate":
                     _send({"ok": True, "result": worker.evaluate()})
                 elif cmd == "close":
+                    worker._active_task_id = None
+                    worker._active_task_key = os.urandom(32)
                     worker._cleanup()
                     _send({"ok": True})
                     break

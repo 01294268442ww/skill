@@ -5,9 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Sequence
 
-from cegis_skill.sandbox import SandboxError, eval_match, eval_match_v3
+from cegis_skill.sandbox import SandboxError, eval_match, eval_match_v3_safe
 from cegis_skill.sanitize import canonical_action_key
-from cegis_skill.types import Skill, Trajectory
+from cegis_skill.types import Skill, StepRecord, Trajectory
 
 _REWARD_EPS = 1e-9
 
@@ -154,8 +154,8 @@ def attribute_pair(
 
 
 def compute_fcr(results: Sequence[AttributionResult]) -> float | None:
-    """Eq. (2): 虚假记功率 FCR (分母为 0 返回 None)。"""
-    valid = [r for r in results if r.valid]
+    """Eq. (2): 虚假记功率 FCR (仅纳入有效且胜场证据可判定的配对; 分母为 0 返回 None)。"""
+    valid = [r for r in results if r.valid and getattr(r, "evidence_complete", True)]
     denom = sum(r.w_out for r in valid)
     if denom == 0:
         return None
@@ -251,6 +251,44 @@ class AttributionResultV3:
         )
 
 
+def _validate_step_actions(step: StepRecord, expected_step_num: int) -> tuple[bool, str]:
+    if step.actions is None:
+        return False, "missing_action_evidence"
+    if not isinstance(step.actions, tuple):
+        return False, "invalid_action_container"
+    if step.step != expected_step_num:
+        return False, f"step_number_mismatch:{step.step}!={expected_step_num}"
+    for idx, att in enumerate(step.actions):
+        if att.step != expected_step_num:
+            return False, f"action_step_mismatch:{att.step}!={expected_step_num}"
+        if att.event_index != idx:
+            return False, f"action_event_index_invalid:{att.event_index}!={idx}"
+        if not isinstance(att.ok, bool) or not isinstance(att.rejected, bool):
+            return False, "invalid_action_bool_fields"
+        if att.ok and att.rejected:
+            return False, "contradictory_action_result"
+    return True, ""
+
+
+def _compare_step_actions(s0: StepRecord, s1: StepRecord) -> str:
+    """比较两臂单步动作序列: 返回 'equal' | 'different' | 'unknown' (判等与公开脱敏分离)。"""
+    assert s0.actions is not None and s1.actions is not None
+    if len(s0.actions) != len(s1.actions):
+        return "different"
+    saw_unknown = False
+    for a0, a1 in zip(s0.actions, s1.actions):
+        if canonical_action_key(a0) != canonical_action_key(a1):
+            return "different"
+        t0 = getattr(a0, "_eq_token", None)
+        t1 = getattr(a1, "_eq_token", None)
+        if t0 is not None and t1 is not None:
+            if t0 != t1:
+                return "different"
+        else:
+            saw_unknown = True
+    return "unknown" if saw_unknown else "equal"
+
+
 def attribute_pair_v3(
     tau_empty: Trajectory,
     tau_plus: Trajectory,
@@ -293,12 +331,22 @@ def attribute_pair_v3(
     w_out = 1 if reward_improved else 0
     l_out = 1 if reward_degraded else 0
 
-    missing_empty = any(s.actions is None for s in tau_empty.steps[t_trig - 1 :])
-    missing_plus = any(s.actions is None for s in tau_plus.steps[t_trig - 1 :])
-    evidence_complete = not (missing_empty or missing_plus)
-    unknown_reason = "missing_action_evidence" if not evidence_complete else ""
+    evidence_complete = True
+    unknown_reason = ""
 
-    # 按规范化的 (op, target, params) 与步内事件顺序查找首个分叉步 t_div (>= t_trig)
+    # 严格校验触发步及之后的动作容器、步号、顺序与布尔结果字段
+    for arm_name, traj in (("baseline", tau_empty), ("branch", tau_plus)):
+        for t in range(t_trig, len(traj.steps) + 1):
+            ok_step, bad_reason = _validate_step_actions(traj.steps[t - 1], t)
+            if not ok_step:
+                evidence_complete = False
+                if not unknown_reason:
+                    unknown_reason = f"{arm_name}_{bad_reason}"
+                break
+        if not evidence_complete:
+            break
+
+    # 按规范化公开键 + 内部临时判等摘要 (严格保留重复与事件顺序) 查找首分叉步 t_div
     max_len = max(len(tau_empty.steps), len(tau_plus.steps))
     t_div: int | None = None
     for t in range(t_trig, max_len + 1):
@@ -307,33 +355,43 @@ def attribute_pair_v3(
             break
         s0 = tau_empty.steps[t - 1]
         s1 = tau_plus.steps[t - 1]
-        if s0.actions is None or s1.actions is None:
+        ok0, bad0 = _validate_step_actions(s0, t)
+        ok1, bad1 = _validate_step_actions(s1, t)
+        if not ok0 or not ok1:
             evidence_complete = False
-            unknown_reason = "missing_action_evidence_at_divergence"
+            if not unknown_reason:
+                unknown_reason = f"divergence_{bad0 or bad1}"
             t_div = None
             break
-        k0 = tuple(canonical_action_key(a) for a in sorted(s0.actions, key=lambda a: a.event_index))
-        k1 = tuple(canonical_action_key(a) for a in sorted(s1.actions, key=lambda a: a.event_index))
-        if k0 != k1:
+        cmp_res = _compare_step_actions(s0, s1)
+        if cmp_res == "different":
             t_div = t
             break
+        if cmp_res == "unknown":
+            evidence_complete = False
+            if not unknown_reason:
+                unknown_reason = "lossy_action_equality_unknown"
+            t_div = None
+            break
 
-    # 计算 div_ok (注入臂首分叉步是否执行成功)
+    # 独立计算 div_ok 与伤害 L (不依赖 match_py 求值是否成功)
     div_ok: bool | None = None
     if t_div is not None:
         if t_div <= len(tau_plus.steps):
             s1_div = tau_plus.steps[t_div - 1]
-            if s1_div.actions is None:
+            ok_div, bad_div = _validate_step_actions(s1_div, t_div)
+            if not ok_div:
                 div_ok = None
                 evidence_complete = False
                 if not unknown_reason:
-                    unknown_reason = "missing_action_evidence_at_div_step"
+                    unknown_reason = f"branch_div_{bad_div}"
             else:
-                div_ok = bool(s1_div.ok) and all(bool(a.ok) and not bool(a.rejected) for a in s1_div.actions)
+                div_ok = bool(s1_div.ok) and all(bool(a.ok) and not bool(a.rejected) for a in (s1_div.actions or ()))
         else:
             div_ok = False
+    l_s = 1 if (t_div is not None and l_out == 1) else 0
 
-    # 逐次按 (step, event_index) 评估 match_py (受限视图), 避免缺失证据猜测
+    # 逐次按步内顺序评估 match_py (受限视图 + 运行期异常隔离, 不得吞掉引擎 bug 或掩盖伤害)
     t_do_try: int | None = None
     t_do: int | None = None
     first_match_ok: bool | None = None
@@ -341,37 +399,65 @@ def attribute_pair_v3(
     try:
         for t in range(t_trig, len(tau_plus.steps) + 1):
             step = tau_plus.steps[t - 1]
-            if step.actions is None:
+            ok_step, _ = _validate_step_actions(step, t)
+            if not ok_step:
                 break
-            for attempt in sorted(step.actions, key=lambda a: a.event_index):
-                if eval_match_v3(skill.match_src, attempt):
+            for attempt in step.actions or ():
+                matched, eval_err = eval_match_v3_safe(skill.match_src, attempt)
+                if matched is None:
+                    evidence_complete = False
+                    if not unknown_reason:
+                        unknown_reason = eval_err
+                    break
+                if matched:
                     attempt_ok = bool(attempt.ok) and not bool(attempt.rejected)
                     if t_do_try is None:
                         t_do_try = t
                         first_match_ok = attempt_ok
                     if attempt_ok and t_do is None:
                         t_do = t
+            if not evidence_complete and unknown_reason.startswith("match_eval_error:"):
+                break
             if t_do is not None and t_do_try is not None:
                 break
 
         if t_div is not None:
             if t_div <= len(tau_empty.steps):
                 s0_div = tau_empty.steps[t_div - 1]
-                if s0_div.actions is None:
+                ok0_div, bad0_div = _validate_step_actions(s0_div, t_div)
+                if not ok0_div:
                     baseline_matched_div = None
                     evidence_complete = False
                     if not unknown_reason:
-                        unknown_reason = "missing_action_evidence_at_baseline_div"
+                        unknown_reason = f"baseline_div_{bad0_div}"
                 else:
-                    baseline_matched_div = any(
-                        eval_match_v3(skill.match_src, a)
-                        for a in sorted(s0_div.actions, key=lambda a: a.event_index)
-                    )
+                    saw_match = False
+                    saw_err = False
+                    for a in s0_div.actions or ():
+                        m_res, m_err = eval_match_v3_safe(skill.match_src, a)
+                        if m_res is None:
+                            saw_err = True
+                            evidence_complete = False
+                            if not unknown_reason:
+                                unknown_reason = m_err
+                            break
+                        if m_res:
+                            saw_match = True
+                    baseline_matched_div = None if saw_err else saw_match
             else:
                 baseline_matched_div = False
-    except SandboxError:
+    except SandboxError as exc:
+        if l_s == 1:
+            return AttributionResultV3(
+                valid=True, evidence_complete=False, unknown_reason=f"invalid_match_sandbox:{exc}",
+                a_s=0, f_s=0, w_s=0, l_s=1, w_out=w_out, l_out=l_out,
+                reward_improved=reward_improved, reward_degraded=reward_degraded,
+                success_flip=success_flip, success_regressed=success_regressed,
+                tag="confirmed_harm", t_trig=t_trig, t_div=t_div, t_do_try=None, t_do=None,
+                gap=None, baseline_matched_div=None, div_ok=div_ok,
+            )
         return AttributionResultV3(
-            valid=False, evidence_complete=False, unknown_reason="invalid_match_sandbox",
+            valid=False, evidence_complete=False, unknown_reason=f"invalid_match_sandbox:{exc}",
             a_s=0, f_s=0, w_s=0, l_s=0, w_out=0, l_out=0,
             reward_improved=reward_improved, reward_degraded=reward_degraded,
             success_flip=success_flip, success_regressed=success_regressed,
@@ -393,12 +479,11 @@ def attribute_pair_v3(
         and baseline_matched_div is False
     )
     w_s = 1 if (common and gap is not None and (gap == 0 or (gap == 1 and div_ok is True))) else 0
-    l_s = 1 if (t_div is not None and l_out == 1) else 0
 
     if l_s == 1:
         tag = "confirmed_harm"
     elif not evidence_complete:
-        tag = "unknown_missing_evidence"
+        tag = "unknown_match_eval_error" if unknown_reason.startswith("match_eval_error:") else "unknown_missing_evidence"
     elif w_s == 1:
         tag = "causal_win"
     elif w_out == 1 and t_div is None:

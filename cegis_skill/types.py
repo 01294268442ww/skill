@@ -5,12 +5,21 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from cegis_skill.sanitize import sanitize_params, sanitize_target
+from cegis_skill.sanitize import (
+    compute_ephemeral_eq_token,
+    has_lossy_redaction,
+    sanitize_params,
+    sanitize_target,
+)
+
+
+def _is_strict_int(v: Any) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
 
 
 @dataclass(frozen=True)
 class ActionAttempt:
-    """单次有序动作尝试记录 (严格 7 字段白名单, 供 Stage 1 v3 归因与审计)。"""
+    """单次有序动作尝试记录 (公开严格 7 字段白名单; 内部临时判等摘要永不序列化/暴露)。"""
 
     step: int
     event_index: int
@@ -19,6 +28,40 @@ class ActionAttempt:
     params: dict[str, Any] = field(default_factory=dict)
     ok: bool = True
     rejected: bool = False
+    _eq_token: str | None = field(default=None, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if not _is_strict_int(self.step) or self.step < 1:
+            raise ValueError(f"invalid action step: {self.step!r}")
+        if not _is_strict_int(self.event_index) or self.event_index < 0:
+            raise ValueError(f"invalid action event_index: {self.event_index!r}")
+        if not isinstance(self.op, str) or not self.op.strip():
+            raise ValueError(f"invalid action op: {self.op!r}")
+        if not isinstance(self.ok, bool):
+            raise TypeError(f"action ok must be bool, got {type(self.ok).__name__}")
+        if not isinstance(self.rejected, bool):
+            raise TypeError(f"action rejected must be bool, got {type(self.rejected).__name__}")
+        if self.ok and self.rejected:
+            raise ValueError("contradictory action result: ok=True with rejected=True")
+        if not isinstance(self.params, dict):
+            raise TypeError(f"action params must be dict, got {type(self.params).__name__}")
+        if self.target is None:
+            raise TypeError("action target must be str, got None")
+        if not isinstance(self.target, str):
+            raw_target = str(self.target)
+        else:
+            raw_target = self.target
+        op_clean = self.op.strip()
+        # 在有损脱敏前保留内部判等能力; 若输入已含占位符或截断标记则置 None (判等未知)
+        eq_tok = self._eq_token
+        if eq_tok is not None and not isinstance(eq_tok, str):
+            raise TypeError(f"invalid _eq_token type: {type(eq_tok).__name__}")
+        if eq_tok is None and not has_lossy_redaction(raw_target, self.params):
+            eq_tok = compute_ephemeral_eq_token(op_clean, raw_target, self.params)
+        object.__setattr__(self, "op", op_clean)
+        object.__setattr__(self, "target", sanitize_target(raw_target))
+        object.__setattr__(self, "params", sanitize_params(self.params))
+        object.__setattr__(self, "_eq_token", eq_tok)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -32,15 +75,46 @@ class ActionAttempt:
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "ActionAttempt":
+    def from_dict(cls, data: dict[str, Any], *, eq_token: str | None = None) -> "ActionAttempt":
+        if not isinstance(data, dict):
+            raise TypeError(f"ActionAttempt data must be dict, got {type(data).__name__}")
+        required = ("step", "event_index", "op", "ok", "rejected")
+        missing = [k for k in required if k not in data]
+        if missing:
+            raise KeyError(f"missing required ActionAttempt field(s): {','.join(missing)}")
+        step = data["step"]
+        event_index = data["event_index"]
+        op = data["op"]
+        ok = data["ok"]
+        rejected = data["rejected"]
+        raw_params = data.get("params", {})
+        raw_target = data.get("target", "")
+        if not _is_strict_int(step) or step < 1:
+            raise ValueError(f"invalid action step: {step!r}")
+        if not _is_strict_int(event_index) or event_index < 0:
+            raise ValueError(f"invalid action event_index: {event_index!r}")
+        if not isinstance(op, str) or not op.strip():
+            raise ValueError(f"invalid action op: {op!r}")
+        if not isinstance(ok, bool):
+            raise TypeError(f"action ok must be explicit bool, got {type(ok).__name__}")
+        if not isinstance(rejected, bool):
+            raise TypeError(f"action rejected must be explicit bool, got {type(rejected).__name__}")
+        if ok and rejected:
+            raise ValueError("contradictory action result: ok=True with rejected=True")
+        if not isinstance(raw_params, dict):
+            raise TypeError(f"action params must be dict, got {type(raw_params).__name__}")
+        if not isinstance(raw_target, str):
+            raise TypeError(f"action target must be str, got {type(raw_target).__name__}")
+        # 绝不读取 data 内的 "_eq_token", 仅接受受信任的内存参数 eq_token
         return cls(
-            step=int(data["step"]),
-            event_index=int(data["event_index"]),
-            op=str(data["op"]),
-            target=sanitize_target(data.get("target", "")),
-            params=sanitize_params(data.get("params", {})),
-            ok=bool(data.get("ok", True)),
-            rejected=bool(data.get("rejected", False)),
+            step=step,
+            event_index=event_index,
+            op=op,
+            target=raw_target,
+            params=raw_params,
+            ok=ok,
+            rejected=rejected,
+            _eq_token=eq_token,
         )
 
 

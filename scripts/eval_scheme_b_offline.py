@@ -28,16 +28,35 @@ def _validate_out_path(run_dir: Path, out_path: Path) -> None:
         raise ValueError(f"refusing to write output inside run_dir: out={op} run_dir={rd}")
 
 
+def _is_strict_bool(v: Any) -> bool:
+    return isinstance(v, bool)
+
+
+def _is_strict_int(v: Any) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _is_strict_pos_int(v: Any) -> bool:
+    return _is_strict_int(v) and v >= 1
+
+
+def _is_strict_bit(v: Any) -> bool:
+    return _is_strict_int(v) and v in (0, 1)
+
+
 def _empty_bucket() -> dict[str, Any]:
     return {
         "total": 0,
         "invalid": 0,
+        "data_errors": 0,
+        "data_error_reasons": {},
         "determinable": 0,
         "unknown": 0,
         "unknown_reasons": {},
         "w_a_count": 0,
         "w_b_count": 0,
         "a_subset_of_b_verified": True,
+        "b_only_all_gap_gt_1_and_div_ok": True,
         "audit_consistency_mismatches": 0,
         "w_a_success_flips": 0,
         "w_b_success_flips": 0,
@@ -48,6 +67,7 @@ def _empty_bucket() -> dict[str, Any]:
         "gap_distribution_w_b": {},
         "gap_distribution_b_only": {},
         "unknown_records": [],
+        "data_error_records": [],
     }
 
 
@@ -56,25 +76,15 @@ def _eval_v3_records(records: list[dict[str, Any]]) -> dict[str, dict[str, Any]]
         "source": _empty_bucket(),
         "cross_task": _empty_bucket(),
     }
-    stats: dict[str, dict[str, Any]] = {
-        k: {
-            "unk": Counter(),
-            "g_all": Counter(),
-            "g_a": Counter(),
-            "g_b": Counter(),
-            "g_bo": Counter(),
-            "a_ids": set(),
-            "b_ids": set(),
-        }
-        for k in buckets
-    }
+    stats: dict[str, dict[str, Any]] = {}
 
-    for rec in records:
-        ptype = str(rec.get("pair_type", "cross_task"))
+    def _ensure_bucket(ptype: str) -> tuple[dict[str, Any], dict[str, Any]]:
         if ptype not in buckets:
             buckets[ptype] = _empty_bucket()
+        if ptype not in stats:
             stats[ptype] = {
                 "unk": Counter(),
+                "err": Counter(),
                 "g_all": Counter(),
                 "g_a": Counter(),
                 "g_b": Counter(),
@@ -82,61 +92,215 @@ def _eval_v3_records(records: list[dict[str, Any]]) -> dict[str, dict[str, Any]]
                 "a_ids": set(),
                 "b_ids": set(),
             }
-        b = buckets[ptype]
-        st = stats[ptype]
+        return buckets[ptype], stats[ptype]
+
+    for k in ("source", "cross_task"):
+        _ensure_bucket(k)
+
+    # 先检查全局 pair_id 唯一性, 重复记录全部隔离为 data_error
+    id_counts: Counter[str] = Counter()
+    for rec in records:
+        if isinstance(rec, dict) and isinstance(rec.get("pair_id"), str) and rec["pair_id"].strip():
+            id_counts[rec["pair_id"].strip()] += 1
+
+    def _mark_error(b: dict[str, Any], st: dict[str, Any], pid: str, rec: Any, reason: str) -> None:
+        b["data_errors"] += 1
+        st["err"][reason] += 1
+        b["data_error_records"].append({
+            "pair_id": pid,
+            "task_id": rec.get("task_id") if isinstance(rec, dict) else None,
+            "skill_id": rec.get("skill_id") if isinstance(rec, dict) else None,
+            "reason": reason,
+        })
+
+    def _mark_unknown(
+        b: dict[str, Any], st: dict[str, Any], pid: str, rec: dict[str, Any], reason: str,
+        t_div: Any = None, t_do: Any = None, gap: Any = None,
+    ) -> None:
+        b["unknown"] += 1
+        st["unk"][reason] += 1
+        b["unknown_records"].append({
+            "pair_id": pid,
+            "task_id": rec.get("task_id"),
+            "skill_id": rec.get("skill_id"),
+            "reason": reason,
+            "t_div": t_div,
+            "t_do": t_do,
+            "gap": gap,
+        })
+
+    for rec in records:
+        ptype = str(rec.get("pair_type", "cross_task")) if isinstance(rec, dict) else "cross_task"
+        b, st = _ensure_bucket(ptype)
         b["total"] += 1
 
-        if not bool(rec.get("valid", False)):
+        if not isinstance(rec, dict):
+            _mark_error(b, st, "", rec, "record_not_dict")
+            continue
+        raw_pid = rec.get("pair_id")
+        if not isinstance(raw_pid, str) or not raw_pid.strip():
+            _mark_error(b, st, "", rec, "missing_or_invalid_pair_id")
+            continue
+        pid = raw_pid.strip()
+        if id_counts[pid] > 1:
+            _mark_error(b, st, pid, rec, "duplicate_pair_id")
+            continue
+
+        if "valid" not in rec or not _is_strict_bool(rec["valid"]):
+            _mark_error(b, st, pid, rec, "missing_or_invalid_valid")
+            continue
+        if rec["valid"] is False:
             b["invalid"] += 1
             continue
 
-        pid = str(rec.get("pair_id", ""))
-        gap = rec.get("gap")
-        t_div = rec.get("t_div")
-        t_do = rec.get("t_do")
-        if gap is None and t_div is not None and t_do is not None:
-            gap = int(t_do) - int(t_div)
-        if gap is not None:
-            gap = int(gap)
-            st["g_all"][str(gap)] += 1
-
-        ev_complete = rec.get("evidence_complete")
-        baseline_matched_div = rec.get("baseline_matched_div")
-        div_ok = rec.get("div_ok")
-        reward_improved = rec.get("reward_improved")
-        if reward_improved is None:
-            reward_improved = (int(rec.get("W_out", 0)) == 1)
-        a_s = int(rec.get("A_s", 0))
-        f_s = int(rec.get("F_s", 0))
-        success_flip = bool(rec.get("success_flip", False))
-
-        missing_reason: str | None = None
-        if ev_complete is not True:
-            missing_reason = str(rec.get("unknown_reason") or "missing_action_evidence")
-        elif "baseline_matched_div" not in rec or (t_div is not None and baseline_matched_div is None):
-            missing_reason = "missing_baseline_matched_div"
-        elif gap is not None and gap > 0 and div_ok is None:
-            missing_reason = "missing_div_ok"
-        elif reward_improved is True and a_s == 1 and f_s == 0 and t_div is not None and t_do is not None and gap is None:
-            missing_reason = "missing_gap"
-
-        if missing_reason is not None:
-            b["unknown"] += 1
-            st["unk"][missing_reason] += 1
-            b["unknown_records"].append({
-                "pair_id": pid,
-                "task_id": rec.get("task_id"),
-                "skill_id": rec.get("skill_id"),
-                "reason": missing_reason,
-                "t_div": t_div,
-                "t_do": t_do,
-                "gap": gap,
-            })
+        # 严格校验时间点与 gap 类型及一致性
+        t_trig = rec.get("t_trig")
+        if "t_trig" in rec and t_trig is not None and not _is_strict_pos_int(t_trig):
+            _mark_error(b, st, pid, rec, "invalid_t_trig_type")
+            continue
+        t_do_try = rec.get("t_do_try")
+        if "t_do_try" in rec and t_do_try is not None and not _is_strict_pos_int(t_do_try):
+            _mark_error(b, st, pid, rec, "invalid_t_do_try_type")
             continue
 
+        t_div_present = "t_div" in rec
+        t_do_present = "t_do" in rec
+        t_div = rec.get("t_div")
+        t_do = rec.get("t_do")
+        if t_div_present and t_div is not None and not _is_strict_pos_int(t_div):
+            _mark_error(b, st, pid, rec, "invalid_t_div_type")
+            continue
+        if t_do_present and t_do is not None and not _is_strict_pos_int(t_do):
+            _mark_error(b, st, pid, rec, "invalid_t_do_type")
+            continue
+
+        if t_trig is not None:
+            if t_div is not None and t_div < t_trig:
+                _mark_error(b, st, pid, rec, "t_div_before_t_trig")
+                continue
+            if t_do is not None and t_do < t_trig:
+                _mark_error(b, st, pid, rec, "t_do_before_t_trig")
+                continue
+            if t_do_try is not None and t_do_try < t_trig:
+                _mark_error(b, st, pid, rec, "t_do_try_before_t_trig")
+                continue
+        if "t_do_try" in rec:
+            if t_do is not None and t_do_try is None:
+                _mark_error(b, st, pid, rec, "t_do_without_t_do_try")
+                continue
+            if t_do is not None and t_do_try is not None and t_do < t_do_try:
+                _mark_error(b, st, pid, rec, "t_do_before_t_do_try")
+                continue
+
+        exp_gap: int | None = (t_do - t_div) if (t_div is not None and t_do is not None) else None
+        if "gap" in rec:
+            raw_gap = rec["gap"]
+            if raw_gap is None:
+                if exp_gap is not None:
+                    _mark_error(b, st, pid, rec, "gap_missing_for_present_times")
+                    continue
+            elif not _is_strict_int(raw_gap):
+                _mark_error(b, st, pid, rec, "invalid_gap_type")
+                continue
+            elif exp_gap is None or raw_gap != exp_gap:
+                _mark_error(b, st, pid, rec, "gap_mismatch")
+                continue
+        gap = exp_gap
+        if gap is not None:
+            st["g_all"][str(gap)] += 1
+
+        # 严格校验 evidence_complete / reward_improved / W_out / A_s / F_s / baseline_matched_div / div_ok / W_A
+        if "evidence_complete" in rec and not _is_strict_bool(rec["evidence_complete"]):
+            _mark_error(b, st, pid, rec, "invalid_evidence_complete_type")
+            continue
+        ev_complete = rec.get("evidence_complete")
+
+        ri_present = "reward_improved" in rec
+        wo_present = "W_out" in rec
+        if ri_present and not _is_strict_bool(rec["reward_improved"]):
+            _mark_error(b, st, pid, rec, "invalid_reward_improved_type")
+            continue
+        if wo_present and not _is_strict_bit(rec["W_out"]):
+            _mark_error(b, st, pid, rec, "invalid_W_out_type")
+            continue
+        if ri_present and wo_present and int(rec["reward_improved"]) != int(rec["W_out"]):
+            _mark_error(b, st, pid, rec, "reward_improved_W_out_mismatch")
+            continue
+        reward_improved: bool | None = (
+            rec["reward_improved"] if ri_present else (bool(rec["W_out"]) if wo_present else None)
+        )
+
+        a_present = "A_s" in rec
+        f_present = "F_s" in rec
+        if a_present and not _is_strict_bit(rec["A_s"]):
+            _mark_error(b, st, pid, rec, "invalid_A_s_type")
+            continue
+        if f_present and not _is_strict_bit(rec["F_s"]):
+            _mark_error(b, st, pid, rec, "invalid_F_s_type")
+            continue
+
+        if "baseline_matched_div" in rec and rec["baseline_matched_div"] is not None and not _is_strict_bool(rec["baseline_matched_div"]):
+            _mark_error(b, st, pid, rec, "invalid_baseline_matched_div_type")
+            continue
+        if "div_ok" in rec and rec["div_ok"] is not None and not _is_strict_bool(rec["div_ok"]):
+            _mark_error(b, st, pid, rec, "invalid_div_ok_type")
+            continue
+        if "W_A" in rec and not _is_strict_bit(rec["W_A"]):
+            _mark_error(b, st, pid, rec, "invalid_W_A_type")
+            continue
+        if "success_flip" in rec and not _is_strict_bool(rec["success_flip"]):
+            _mark_error(b, st, pid, rec, "invalid_success_flip_type")
+            continue
+
+        # 缺失必要字段一律标记 unknown, 严禁给 F_s 等字段补默认值
+        if "evidence_complete" not in rec:
+            _mark_unknown(b, st, pid, rec, "missing_evidence_complete", t_div, t_do, gap)
+            continue
+        if ev_complete is not True:
+            _mark_unknown(b, st, pid, rec, str(rec.get("unknown_reason") or "missing_action_evidence"), t_div, t_do, gap)
+            continue
+        if reward_improved is None:
+            _mark_unknown(b, st, pid, rec, "missing_reward_improved", t_div, t_do, gap)
+            continue
+        if not t_div_present:
+            _mark_unknown(b, st, pid, rec, "missing_t_div", t_div, t_do, gap)
+            continue
+        if not t_do_present:
+            _mark_unknown(b, st, pid, rec, "missing_t_do", t_div, t_do, gap)
+            continue
+        if not a_present:
+            _mark_unknown(b, st, pid, rec, "missing_A_s", t_div, t_do, gap)
+            continue
+        if not f_present:
+            _mark_unknown(b, st, pid, rec, "missing_F_s", t_div, t_do, gap)
+            continue
+
+        a_s = int(rec["A_s"])
+        f_s = int(rec["F_s"])
+        if (a_s == 1) != (t_do is not None):
+            _mark_error(b, st, pid, rec, "A_s_t_do_mismatch")
+            continue
+        if "t_do_try" in rec:
+            if f_s == 1 and t_do_try is None:
+                _mark_error(b, st, pid, rec, "F_s_without_t_do_try")
+                continue
+            if a_s == 1 and f_s == 0 and t_do_try is None:
+                _mark_error(b, st, pid, rec, "A_s_without_t_do_try")
+                continue
+
+        baseline_matched_div = rec.get("baseline_matched_div")
+        div_ok = rec.get("div_ok")
+        if t_div is not None and ("baseline_matched_div" not in rec or baseline_matched_div is None):
+            _mark_unknown(b, st, pid, rec, "missing_baseline_matched_div", t_div, t_do, gap)
+            continue
+        if gap is not None and gap > 0 and ("div_ok" not in rec or div_ok is None):
+            _mark_unknown(b, st, pid, rec, "missing_div_ok", t_div, t_do, gap)
+            continue
+
+        success_flip = bool(rec.get("success_flip", False))
         b["determinable"] += 1
         common = (
-            bool(reward_improved)
+            reward_improved is True
             and a_s == 1
             and f_s == 0
             and t_div is not None
@@ -184,11 +348,16 @@ def _eval_v3_records(records: list[dict[str, Any]]) -> dict[str, dict[str, Any]]
     for ptype, b in buckets.items():
         st = stats[ptype]
         b["unknown_reasons"] = dict(sorted(st["unk"].items()))
+        b["data_error_reasons"] = dict(sorted(st["err"].items()))
         b["gap_distribution_all_with_gap"] = dict(sorted(st["g_all"].items(), key=lambda kv: int(kv[0])))
         b["gap_distribution_w_a"] = dict(sorted(st["g_a"].items(), key=lambda kv: int(kv[0])))
         b["gap_distribution_w_b"] = dict(sorted(st["g_b"].items(), key=lambda kv: int(kv[0])))
         b["gap_distribution_b_only"] = dict(sorted(st["g_bo"].items(), key=lambda kv: int(kv[0])))
         b["a_subset_of_b_verified"] = st["a_ids"].issubset(st["b_ids"])
+        b["b_only_all_gap_gt_1_and_div_ok"] = all(
+            item["gap"] is not None and item["gap"] > 1 and item["div_ok"] is True
+            for item in b["b_only_additions"]
+        )
     return buckets
 
 
@@ -304,10 +473,18 @@ def evaluate_run_dir(run_dir: Path) -> dict[str, Any]:
         buckets, meta = _eval_legacy_v1_v2(run_dir)
         source_format = "legacy_events_state"
 
+    all_invariants_ok = all(
+        b["data_errors"] == 0
+        and b["audit_consistency_mismatches"] == 0
+        and b["a_subset_of_b_verified"]
+        and b["b_only_all_gap_gt_1_and_div_ok"]
+        for b in (buckets["source"], buckets["cross_task"])
+    )
     return {
         "run_dir": str(run_dir),
         "source_format": source_format,
         "meta": meta,
+        "all_invariants_ok": all_invariants_ok,
         "scheme_a_rule": "W_A = common AND (gap == 0 OR (gap == 1 AND div_ok))",
         "scheme_b_rule": "W_B = common AND (gap == 0 OR (gap > 0 AND div_ok))",
         "caveat": OFFLINE_CAVEAT,

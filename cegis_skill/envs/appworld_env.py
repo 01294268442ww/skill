@@ -85,7 +85,17 @@ def _dict_to_step(d: dict[str, Any]) -> tuple[StepRecord, str, bool]:
     raw_actions = d.get("actions")
     actions: tuple[ActionAttempt, ...] | None = None
     if raw_actions is not None:
-        actions = tuple(ActionAttempt.from_dict(a) for a in raw_actions)
+        if not isinstance(raw_actions, list):
+            raise TypeError(f"step actions must be list or None, got {type(raw_actions).__name__}")
+        parsed: list[ActionAttempt] = []
+        for item in raw_actions:
+            if not isinstance(item, dict):
+                raise TypeError(f"action item must be dict, got {type(item).__name__}")
+            eq_tok = item.get("_eq_token")
+            if eq_tok is not None and not isinstance(eq_tok, str):
+                raise TypeError(f"action _eq_token must be str or None, got {type(eq_tok).__name__}")
+            parsed.append(ActionAttempt.from_dict(item, eq_token=eq_tok))
+        actions = tuple(parsed)
     rec = StepRecord(
         step=int(d["step"]),
         op=str(d["op"]),

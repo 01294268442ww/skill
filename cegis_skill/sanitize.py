@@ -5,9 +5,14 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import io
 import json
 import math
+import os
 import re
+import tokenize
 from typing import Any
 
 MAX_PARAM_DEPTH = 2
@@ -15,6 +20,19 @@ MAX_PARAM_ITEMS = 16
 MAX_PARAM_STR_LEN = 64
 MAX_LIST_ITEMS = 8
 MAX_TARGET_LEN = 128
+
+_PROCESS_EPHEMERAL_KEY = os.urandom(32)
+
+_REDACTION_PLACEHOLDERS = frozenset({
+    "<REDACTED>",
+    "<TEXT_REDACTED>",
+    "<EMAIL_REDACTED>",
+    "<KEY_REDACTED>",
+    "<JWT_REDACTED>",
+    "<PHONE_REDACTED>",
+    "<NESTED_REDACTED>",
+    "<LIST_REDACTED>",
+})
 
 _SENSITIVE_SUBSTRINGS = (
     "password",
@@ -220,8 +238,85 @@ def sanitize_text(val: Any, max_len: int = 300) -> str:
     return scrubbed[:max_len]
 
 
+def _has_placeholder(val: Any) -> bool:
+    if isinstance(val, str):
+        return any(ph in val for ph in _REDACTION_PLACEHOLDERS)
+    if isinstance(val, dict):
+        if "__truncated__" in val:
+            return True
+        return any(_has_placeholder(k) or _has_placeholder(v) for k, v in val.items())
+    if isinstance(val, (list, tuple)):
+        return any(_has_placeholder(x) for x in val)
+    return False
+
+
+def has_lossy_redaction(target: Any, params: Any) -> bool:
+    """检查目标或参数中是否已包含有损脱敏占位符或截断标记。"""
+    return _has_placeholder(target) or _has_placeholder(params)
+
+
+def _canonical_raw(val: Any) -> Any:
+    if val is None or isinstance(val, (bool, int, str)):
+        return val
+    if isinstance(val, float):
+        return val if math.isfinite(val) else f"<NONFINITE:{val}>"
+    if isinstance(val, dict):
+        return {
+            str(k): _canonical_raw(v)
+            for k, v in sorted(val.items(), key=lambda kv: str(kv[0]))
+        }
+    if isinstance(val, (list, tuple)):
+        return [_canonical_raw(x) for x in val]
+    if isinstance(val, (set, frozenset)):
+        items = [_canonical_raw(x) for x in val]
+        return sorted(items, key=lambda x: json.dumps(x, sort_keys=True, ensure_ascii=False))
+    return str(val)
+
+
+def compute_ephemeral_eq_token(
+    op: str,
+    raw_target: Any,
+    raw_params: Any,
+    *,
+    key: bytes | None = None,
+) -> str:
+    """使用仅驻留内存的临时 HMAC 密钥生成动作判等摘要 (严禁落盘或暴露给模型/match_py)。"""
+    payload = {
+        "op": str(op).strip(),
+        "target": str(raw_target or "").strip(),
+        "params": _canonical_raw(raw_params if isinstance(raw_params, dict) else {}),
+    }
+    raw_bytes = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode(
+        "utf-8", errors="replace"
+    )
+    return hmac.new(key or _PROCESS_EPHEMERAL_KEY, raw_bytes, hashlib.sha256).hexdigest()[:32]
+
+
+def normalize_python_code(code: str) -> str:
+    """规范化纯 Python 非调用动作: 去除无意义空白与注释, 保留字面量与结构差异。"""
+    src = str(code or "")
+    if not src.strip():
+        return ""
+    skip_types = {tokenize.NL, tokenize.COMMENT, tokenize.ENCODING, tokenize.ENDMARKER}
+    tokens: list[tuple[int, str]] = []
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(src).readline):
+            if tok.type in skip_types:
+                continue
+            if tok.type == tokenize.NEWLINE:
+                if tokens and tokens[-1][0] != tokenize.NEWLINE:
+                    tokens.append((tokenize.NEWLINE, "\n"))
+                continue
+            tokens.append((tok.type, tok.string))
+        while tokens and tokens[-1][0] == tokenize.NEWLINE:
+            tokens.pop()
+        return json.dumps(tokens, ensure_ascii=False, separators=(",", ":"))
+    except (tokenize.TokenError, IndentationError):
+        return "\n".join(line.strip() for line in src.splitlines() if line.strip())
+
+
 def canonical_action_key(attempt: Any) -> tuple[str, str, str]:
-    """规范化动作键: (op, target, sorted JSON params)。"""
+    """公开规范化动作键: (op, target, sorted JSON params)。"""
     op = str(getattr(attempt, "op", "")).strip()
     target = sanitize_target(getattr(attempt, "target", ""))
     params = sanitize_params(getattr(attempt, "params", {}))
